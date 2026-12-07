@@ -27,6 +27,19 @@ import pytest
 import tools.mcp.connection as _mcp
 from tools.mcp.connection import MCPServerTask, _SSE_EVENT_SIZE_FLOOR_BYTES
 
+# Warm the SDK's httpx at collection time. A first-ever import inside a test stats
+# every sys.path entry, including the interpreter's own ``python312.zip``, and the
+# autouse home_io_guard fixture refuses that (its stdlib exemption compares the raw
+# ``sys.base_prefix`` while the resolved path goes through the PM generation symlink).
+# Collection runs before the per-test fixture, so caching the modules here is enough.
+# ``httpcore2`` runs ``version("httpcore2")`` (an importlib.metadata scan) at import
+# and httpx2 pulls it lazily when a client is built, so warm it explicitly.
+_mcp.sdk_httpx()
+try:
+    import httpcore2  # noqa: F401
+except Exception:
+    pass
+
 FLOOR = _SSE_EVENT_SIZE_FLOOR_BYTES
 UPSTREAM_CAP = 10 * 1024 * 1024
 
