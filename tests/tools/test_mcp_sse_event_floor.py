@@ -1,13 +1,14 @@
 """Hermes' SSE event-size floor must survive upstream touching the same code.
 
 Upstream now caps every MCP HTTP body and every SSE event at
-``tools.mcp_tool_transport._MCP_HTTP_MAX_BODY_BYTES`` (10 MiB) and hands the same cap to
-the SDK as ``max_sse_event_size``. The fork's floor (64 MiB) used to be passed at the
+``tools.mcp.errors._MCP_HTTP_MAX_BODY_BYTES`` (10 MiB, consumed via
+``tools.mcp.transport``) and hands the same cap to the SDK as ``max_sse_event_size``
+(read in ``tools.mcp.connection``). The fork's floor (64 MiB) used to be passed at the
 transport's call site -- an edit inside an upstream-owned file. Upstream changed those
 very lines, the merge conflicted, and the GUI update stopped: "Merge conflict between
 local commits and upstream".
 
-So the floor travels as a runtime swap of the transport module's own globals: the fork
+So the floor travels as a runtime swap of the consumer modules' own globals: the fork
 edits nothing upstream owns, and upstream can keep changing that file freely. The cap
 function's limit is bound as a default argument at import time, so the module global
 alone cannot move it -- the function is wrapped to force the floor.
@@ -23,15 +24,15 @@ from types import SimpleNamespace
 
 import pytest
 
-import tools.mcp_tool as _mcp
-from tools.mcp_tool import MCPServerTask
+import tools.mcp.connection as _mcp
+from tools.mcp.connection import MCPServerTask, _SSE_EVENT_SIZE_FLOOR_BYTES
 
-FLOOR = _mcp._SSE_EVENT_SIZE_FLOOR_BYTES
+FLOOR = _SSE_EVENT_SIZE_FLOOR_BYTES
 UPSTREAM_CAP = 10 * 1024 * 1024
 
 
 def _fake_transport_module(cap: int = UPSTREAM_CAP):
-    """A stand-in for ``tools.mcp_tool_transport`` with upstream's cap shape."""
+    """A stand-in for ``tools.mcp.transport`` with upstream's cap shape."""
     recorded: dict = {}
 
     def _make_mcp_body_cap_transport(httpx_mod, inner_transport, limit: int = cap):
@@ -109,15 +110,17 @@ def test_a_transport_module_without_the_caps_is_untouched():
 def test_the_sdk_receives_the_floor():
     """End to end: the transport hands the SDK the floor as ``max_sse_event_size``.
 
-    Upstream reads ``_MCP_HTTP_MAX_BODY_BYTES`` from its own module global when it
-    builds the SDK call, so raising that global is what the SDK ends up with.
+    Upstream reads ``_MCP_HTTP_MAX_BODY_BYTES`` from ``tools.mcp.connection``'s own
+    module global when it builds the SDK call, so raising that global is what the
+    SDK ends up with.
     """
-    import tools.mcp_tool_transport as transport
+    import tools.mcp.transport as transport
 
     # Register the originals so pytest restores them after this test.
     monkey = pytest.MonkeyPatch()
     monkey.setattr(transport, "_MCP_HTTP_MAX_BODY_BYTES", transport._MCP_HTTP_MAX_BODY_BYTES)
     monkey.setattr(transport, "_make_mcp_body_cap_transport", transport._make_mcp_body_cap_transport)
+    monkey.setattr(_mcp, "_MCP_HTTP_MAX_BODY_BYTES", _mcp._MCP_HTTP_MAX_BODY_BYTES)
     try:
         _mcp._apply_sse_event_size_floor(transport)
         task = MCPServerTask.__new__(MCPServerTask)
@@ -147,3 +150,93 @@ def test_the_sdk_receives_the_floor():
         monkey.undo()
 
     assert captured["kwargs"].get("max_sse_event_size") == FLOOR
+
+
+# ---------------------------------------------------------------------------
+# SSE per-event size floor (httpx2 >= 2.12 regression)
+# ---------------------------------------------------------------------------
+
+class TestWidenSseEventLimit:
+    """httpx2 >= 2.12 caps each SSE event at 1 MiB by default (2.7.0 and older had no
+    cap). Large tool catalogs (e.g. Cloudflare's 3.7k-tool tools/list) arrive as ONE
+    event, the parser aborts mid-stream, and the SDK reports the event as lost
+    ("SSE stream ended without a response"). ``sdk_httpx`` must raise the cap for
+    SDK-created EventSources while leaving explicit caller limits alone."""
+
+    def test_numeric_default_is_raised_to_floor(self):
+        from tools.mcp.connection import _SSE_EVENT_SIZE_FLOOR_BYTES, _widen_sse_event_limit
+
+        default = 1024 * 1024
+
+        def __init__(self, response, max_event_size=default):
+            self.max_event_size = max_event_size
+        class FakeEventSource:
+            pass
+        FakeEventSource.__init__ = __init__
+        module = SimpleNamespace(EventSource=FakeEventSource)
+
+        _widen_sse_event_limit(module)
+        es = module.EventSource(object())
+        assert es.max_event_size >= _SSE_EVENT_SIZE_FLOOR_BYTES
+
+    def test_explicit_smaller_limit_is_respected(self):
+        from tools.mcp.connection import _widen_sse_event_limit
+
+        default = 1024 * 1024
+
+        def __init__(self, response, max_event_size=default):
+            self.max_event_size = max_event_size
+        class FakeEventSource:
+            pass
+        FakeEventSource.__init__ = __init__
+        module = SimpleNamespace(EventSource=FakeEventSource)
+
+        _widen_sse_event_limit(module)
+        es = module.EventSource(object(), max_event_size=4096)
+        assert es.max_event_size == 4096
+
+    def test_unlimited_default_stays_unlimited(self):
+        from tools.mcp.connection import _widen_sse_event_limit
+
+        def __init__(self, response, max_event_size=None):
+            self.max_event_size = max_event_size
+        class FakeEventSource:
+            pass
+        FakeEventSource.__init__ = __init__
+        module = SimpleNamespace(EventSource=FakeEventSource)
+
+        _widen_sse_event_limit(module)
+        es = module.EventSource(object())
+        assert es.max_event_size is None
+
+    def test_module_without_size_parameter_is_untouched(self):
+        """httpx2 2.7.0 has no max_event_size at all — the shim must no-op, not break."""
+        from tools.mcp.connection import _widen_sse_event_limit
+
+        def __init__(self, response):
+            self.response = response
+        class FakeEventSource:
+            pass
+        FakeEventSource.__init__ = __init__
+        module = SimpleNamespace(EventSource=FakeEventSource)
+        original = module.EventSource.__init__
+
+        _widen_sse_event_limit(module)
+        assert module.EventSource.__init__ is original
+
+    def test_shim_is_idempotent(self):
+        from tools.mcp.connection import _widen_sse_event_limit
+
+        default = 1024 * 1024
+
+        def __init__(self, response, max_event_size=default):
+            self.max_event_size = max_event_size
+        class FakeEventSource:
+            pass
+        FakeEventSource.__init__ = __init__
+        module = SimpleNamespace(EventSource=FakeEventSource)
+
+        _widen_sse_event_limit(module)
+        patched = module.EventSource.__init__
+        _widen_sse_event_limit(module)
+        assert module.EventSource.__init__ is patched
