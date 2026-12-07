@@ -474,6 +474,10 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       disabledMessage: (name: string) => string
       disableFailed: (name: string) => string
     }
+    configIssues: {
+      title: string
+      message: (count: number) => string
+    }
     errors: {
       elevenLabsNeedsKey: string
       elevenLabsRejectedKey: string
@@ -644,6 +648,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       keybinds: string
       keysTools: string
       keysSettings: string
+      keysCustom: string
       mcp: string
       archivedChats: string
       sessions: string
@@ -768,6 +773,14 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       optional: string
       createdOn: (date: string) => string
       deleteAction: string
+      editAction: string
+      editTitle: string
+      editDescription: string
+      editConfirm: string
+      saving: string
+      updated: string
+      keepSecretPlaceholder: string
+      editUnsupported: string
       otpField: string
       otpPlaceholder: string
       otpHint: string
@@ -1294,6 +1307,14 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       loading: string
       failedLoad: string
       empty: string
+      customTitle: string
+      customHint: string
+      addCustomKey: string
+      customKeyName: string
+      customKeyNamePlaceholder: string
+      customKeyExists: string
+      invalidKeyName: string
+      add: string
     }
     search: {
       placeholder: string

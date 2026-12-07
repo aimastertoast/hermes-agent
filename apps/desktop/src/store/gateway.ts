@@ -3,7 +3,6 @@ import {
   decideLivenessForceClose,
   type GatewayEvent,
   isGatewayReauthRequired,
-  isStableOpen,
   LIVENESS_REPROBE_DELAY_MS,
   probeGatewayLiveness,
   reconnectBackoffDelayMs,
@@ -13,10 +12,10 @@ import {
 import { batch } from 'nanostores'
 
 import { canonicalOwnerProfile } from '@/api/canonical-protocol'
+import { setConnectionAnswering } from '@/api/client'
 import type { HermesConnection } from '@/global'
 import { HermesGateway } from '@/hermes'
 import { translateNow } from '@/i18n'
-import { UnservedProfileError } from '@/lib/browser-served-profiles'
 import { isMissingRpcMethod } from '@/lib/gateway-rpc'
 import { traceIdentityChange } from '@/lib/identity-trace'
 import { isPermanentLocalGatewayEnsureError } from '@/lib/local-gateway-ensure-failure'
@@ -31,6 +30,7 @@ import {
   isMissingProfileError,
   isStalledDialError,
   recordDialFailure,
+  recordSecondaryDisconnect,
   SECONDARY_STALLED_DIAL_BUDGET
 } from '@/store/gateway-dial-failures'
 import { isKeptRoute } from '@/store/gateway-kept-routes'
@@ -56,6 +56,7 @@ import {
   joinedDialOpened,
   mintSecondaryWsUrl,
   normKey,
+  parksUntilOpen,
   parksUntilSignIn,
   routeOpened,
   type Secondary,
@@ -444,10 +445,8 @@ export function liveSecondaryConnectionIds(): Set<string> {
   return live
 }
 
-// Mirror a backend's connection state into the global composer state, but only
-// when that backend is the one the user is currently looking at. Lets the
-// composer reflect the active profile's socket without a background reconnect
-// flipping the foreground enabled/disabled state.
+// Mirror a backend's connection state into the composer state only for the backend the user is
+// looking at, so a background reconnect never flips the foreground enabled/disabled state.
 function reportGatewayState(profile: string, state: ConnectionState): void {
   // Any socket opening replays parked prompts; hold OS notifications so a
   // launch/reconnect doesn't alert about state that already existed.
@@ -616,7 +615,7 @@ async function openSecondary(entry: Secondary, wake = false): Promise<void> {
       entry.connectionId && desktop.getGatewayWsUrlFor
         ? {
             getGatewayWsUrl: () =>
-              desktop.getGatewayWsUrlFor!({ connectionId: entry.connectionId, profile: entry.profile, ...(wake && { wake }) })
+              desktop.getGatewayWsUrlFor!({ connectionId: entry.connectionId, profile: entry.profile, wake })
           }
         : entry.connectionId
           ? {}
@@ -674,7 +673,7 @@ async function openSecondary(entry: Secondary, wake = false): Promise<void> {
     }
 
     // Parked here, where every dial lands, so not even the first scheduled redial runs.
-    if (error instanceof UnservedProfileError) {
+    if (parksUntilOpen(error)) {
       entry.wantOpen = false
       clearTimer(entry)
     }
@@ -882,22 +881,14 @@ function createSecondary(profile: string, connectionId: null | string = null): S
   entry.offRequest = gateway.onRequest?.(request => dispatchServerRequest(request, profile, connectionId)) ?? (() => {})
   entry.offState = gateway.onState(state => {
     reportGatewayState(scope, state)
+    setConnectionAnswering(connectionId, state === 'open')
 
     if (state === 'open') {
       entry.stalledDials = 0
       entry.openedAt = Date.now()
       clearTimer(entry)
     } else if (state === 'closed' || state === 'error') {
-      // Same stable-open rule as the primary (#83134): an accept-then-close socket
-      // is a failed attempt, so the ladder resets only after a socket that lived.
-      if (isStableOpen(entry.openedAt)) {
-        entry.reconnectAttempt = 0
-        g.dialFailures.delete(scope)
-      } else if (entry.openedAt !== null) {
-        recordDialFailure(entry)
-      }
-
-      entry.openedAt = null
+      recordSecondaryDisconnect(entry)
 
       // A transport drop does not settle a running turn. Its lease must keep
       // the route alive so reconnect can replay missed events and receive the
