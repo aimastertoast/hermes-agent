@@ -605,7 +605,12 @@ export class HermesGateway extends JsonRpcGatewayClient {
     return params
   }
 
-  override async request<T>(method: string, params: Record<string, unknown> = {}, timeoutMs?: number, signal?: AbortSignal): Promise<T> {
+  override async request<T>(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs?: number,
+    signal?: AbortSignal
+  ): Promise<T> {
     // A method with its own budget (a resume) gets it here, at the transport,
     // instead of at every call site: the fork used to pass it explicitly at
     // each `session.resume` call -- nine upstream files, each of which
@@ -619,13 +624,6 @@ export class HermesGateway extends JsonRpcGatewayClient {
       if (budget !== undefined) { return this.request<T>(method, params, budget, signal) }
     }
 
-    if (!this.canonical) { return super.request<T>(method, legacyParams(method, params), timeoutMs, signal) }
-  override async request<T>(
-    method: string,
-    params: Record<string, unknown> = {},
-    timeoutMs?: number,
-    signal?: AbortSignal
-  ): Promise<T> {
     const generation = this.connectionGeneration
     const deadline = requestDeadline(timeoutMs)
 
