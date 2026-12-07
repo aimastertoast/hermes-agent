@@ -304,6 +304,8 @@ describe.each([false, true])('ConfigSettings autosave, simplified mode %s', simp
     } finally {
       vi.useRealTimers()
     }
+  })
+
   it('creates a custom personality on the "Applies to" profile and selects it', async () => {
     scopeProfileMock.set('research')
     getHermesConfigRecord.mockResolvedValue({ display: { personality: '' } })

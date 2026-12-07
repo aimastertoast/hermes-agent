@@ -1979,6 +1979,9 @@ describe('updates settings atoms', () => {
     $updateAllowLocalAhead.set(true)
     expect($updateAllowLocalAhead.get()).toBe(true)
     expect(storage.get('hermes.update.allowLocalAhead')).toBe('true')
+  })
+})
+
 describe('background pre-stage status patches and preference', () => {
   afterEach(() => {
     $updateStatus.set(null)
