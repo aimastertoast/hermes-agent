@@ -8,8 +8,12 @@ lefthook: "sh -c 'if test -f scripts/run-lefthook; then exec sh scripts/run-left
 # commit no job matches never sets up an environment. Absolute: `root:` jobs run in a subdir.
 # `env -u GIT_DIR`: git exports GIT_DIR to hooks in a linked worktree, and with it set
 # `--show-toplevel` answers the job's cwd (apps/desktop/), not the checkout.
+# No double quotes: on Windows lefthook runs the job as `sh.exe -c "<command>"` and the
+# Windows command line does not survive nested quotes -- the inner ones were dropped and
+# the job died with `unexpected EOF while looking for matching ')'`. `xargs -I{}` hands
+# the checkout path over as one argument, so a path containing spaces stays intact.
 templates:
-  just: sh "$(env -u GIT_DIR git rev-parse --show-toplevel)/scripts/hook-just"
+  just: env -u GIT_DIR git rev-parse --show-toplevel | xargs -I{} sh {}/scripts/hook-just
 
 pre-commit:
   jobs:
