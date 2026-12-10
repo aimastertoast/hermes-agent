@@ -94,6 +94,43 @@ def test_liveness_times_out_bounded(monkeypatch):
     assert time.monotonic() - started < 10  # no infinite wait
 
 
+def test_default_liveness_timeout_survives_structural_cold_boot(monkeypatch):
+    """The DEFAULT liveness window must cover a cold gateway boot, not just an
+    explicit --timeout. Regression (2026-12-09): LIVENESS_TIMEOUT_SECONDS was 120.0 but
+    this host's structural boot is ~200 s (two sequential MCP-discovery passes), so both
+    GUI updates false-failed `gateway not live within 120s; last gateway_state='stopped'`
+    and rolled back an otherwise-successful update.
+
+    The module's `time` binding is stepped here so ~220 s of boot elapses
+    instantly: the state stub reports `stopped` until t >= 220 s, then `running`.
+    With the old 120 s default the deadline fires first and the check returns False;
+    the fix must let it pass on the default timeout alone."""
+    class _SteppedClock:
+        """Duck-typed stand-in for the module's `time` binding (monotonic + sleep)."""
+        def __init__(self):
+            self.t = 0.0
+
+        def monotonic(self):
+            return self.t
+
+        def sleep(self, dt):
+            self.t += dt
+
+    monkeypatch.setattr(uv, "time", _SteppedClock())
+    # Clock-driven, not list-driven: a fixed read list would silently stop
+    # guarding the 120 s ceiling if the poll interval ever shrank (the list would
+    # still contain a `running` read before the deadline). Held `stopped` until
+    # t >= 220 (the structural-boot window) so the DEFAULT timeout alone decides.
+    monkeypatch.setattr(
+        uv, "_read_gateway_state",
+        lambda: ({"gateway_state": "running"} if uv.time.t >= 220.0
+                 else {"gateway_state": "stopped"}))
+
+    ok, detail = uv.check_gateway_liveness()  # DEFAULT timeout — no argument at all
+    assert ok, f"structural-boot window must not false-fail under the default: {detail}"
+    assert uv.time.t > 120.0  # really waited past the old buggy ceiling before running
+
+
 def test_run_verification_skips_liveness_when_gateway_was_not_running(two_homes, monkeypatch):
     monkeypatch.setattr(uv, "check_gateway_liveness",
                         lambda *a, **k: pytest.fail("liveness must be skipped"))

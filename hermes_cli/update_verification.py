@@ -31,7 +31,11 @@ from typing import Any, Optional
 
 import yaml
 
-LIVENESS_TIMEOUT_SECONDS = 120.0
+# MUST exceed this host's structural cold boot (~200 s: two sequential
+# MCP-discovery passes) or a healthy update false-fails and rolls back
+# (2026-12-09 GUI rollbacks). 300 s matches the fork's own ceiling
+# MAX_ADAPTIVE_TIMEOUT in gateway_runtime_progress.py.
+LIVENESS_TIMEOUT_SECONDS = 300.0
 LIVENESS_POLL_INTERVAL_SECONDS = 2.0
 PRE_STATE_FILENAME = "pre-state-latest.json"
 

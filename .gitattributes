@@ -40,6 +40,10 @@ docker/entrypoint.sh text eol=lf
 *.html  text eol=lf
 *.svg   text eol=lf
 *.ps1   text eol=crlf
+# This file is compared BYTE-FOR-BYTE by scripts/move/generate_shims.py, which
+# writes LF. A CRLF checkout makes the shim guard fail on every commit, so pin
+# it like every other text file above.
+/.gitattributes text eol=lf
 
 # scripts/ci/prompt_surface.py renders this snapshot with LF on every host and compares bytes.
 tests/fixtures/prompt_surface/** text eol=lf
