@@ -141,6 +141,18 @@ ACL_TARGET = "hermes_cli/update_windows_acl.py"
 ACL_MAX_ADDED = 8
 ACL_MAX_DELETED = 0
 
+# ``hermes_cli/update_cmd_maint.py`` is upstream's post-update maintenance funnel (the
+# Desktop update, the ``hermes update`` CLI, ``update_completion.py`` AND the standalone
+# ``source_completion.py`` prepared child all funnel through its notices). The fork adds
+# ONE bottom-of-file install call that wraps the Windows cua-driver refresh (fork-owned
+# ``hermes_cli/cua_driver_autostart.py``); the wrapper restores upstream's function after
+# each call, so upstream's direct-call tests stay green. Kept OUT of ``.gitattributes``'
+# union list on purpose: maint is the single most fork-hot upstream file, so a silent
+# union garble here is the failure mode a loud conflict prevents.
+MAINT_TARGET = "hermes_cli/update_cmd_maint.py"
+MAINT_MAX_ADDED = 8
+MAINT_MAX_DELETED = 0
+
 # ``hermes_cli/update_cmd_windows.py`` is upstream's Windows gateway-lifecycle
 # module. The fork's part (the Scheduled-Task relaunch, which spawns outside the
 # updater's Job Object, and the post-update gate) lives in the fork-owned
@@ -769,6 +781,31 @@ def test_venv_sync_fork_delta_stays_within_budget() -> None:
         f"{VENV_SYNC_TARGET}: the fork now ADDS {added} line(s) to upstream's file (budget "
         f"{VENV_SYNC_MAX_ADDED}). Keep the decision in hermes_cli/update_desktop_tail.py "
         f"and leave the one call site behind."
+    )
+
+
+def test_update_cmd_maint_fork_delta_stays_within_budget() -> None:
+    """The maintenance funnel's fork delta must stay a bottom-of-file install call.
+
+    ``hermes_cli/update_cmd_maint.py`` owns the post-update notices every update
+    path funnels through. The fork's part is the Windows cua-driver autostart
+    repair install (fork-owned ``hermes_cli/cua_driver_autostart.py``): ONE
+    bottom import + call that wraps the refresh for the duration of one notices
+    run. It stays at the bottom so upstream's edits above it never share a hunk.
+    """
+    delta = _fork_delta(MAINT_TARGET)
+    if delta is None:
+        pytest.skip("no upstream ref to measure the fork's delta against")
+    added, deleted = delta
+    assert deleted <= MAINT_MAX_DELETED, (
+        f"{MAINT_TARGET}: the fork now DELETES {deleted} line(s) of upstream's file "
+        f"(budget {MAINT_MAX_DELETED}). Every deleted line is a line upstream has to "
+        f"restore in the same hunk to collide."
+    )
+    assert added <= MAINT_MAX_ADDED, (
+        f"{MAINT_TARGET}: the fork now ADDS {added} line(s) to upstream's file (budget "
+        f"{MAINT_MAX_ADDED}). Keep the repair in hermes_cli/cua_driver_autostart.py "
+        f"and leave the one bottom-of-file call site behind."
     )
 
 

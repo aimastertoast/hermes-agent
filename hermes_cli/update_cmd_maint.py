@@ -1323,3 +1323,9 @@ def _run_post_update_maintenance(
         record_followup("sqlite_runtime", "the selected Python links an unsafe SQLite runtime",
                         retry="run the installer again")
     return update_complete
+
+# FORK: install the Windows cua-driver autostart repair for every caller of the
+# post-update maintenance (fork-owned; see hermes_cli/cua_driver_autostart.py).
+from hermes_cli.cua_driver_autostart import install_autostart_repair
+
+install_autostart_repair()
