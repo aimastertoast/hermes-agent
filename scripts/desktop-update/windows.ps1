@@ -1959,11 +1959,15 @@ try {
         # repack template + Telegrams the user on failure (never silent).
         $selfhealCode = "from hermes_cli.update_cmd_selfheal import verify_runtime_files; verify_runtime_files()"
         $selfheal = Invoke-HermesStep $pythonExe @("-c", $selfhealCode) "selfheal-verify"
+        # A non-zero exit here means the CHECK could not run (module missing or
+        # import error) -- NOT that the bundle is broken. verify_runtime_files()
+        # reports bundle faults through its own log and return value, and this
+        # script never sees that exit code. Failing the update on it skipped the
+        # gateway restart, the parity verification and the desktop relaunch
+        # below, so the GUI was left down and the update was reported FAILED
+        # even though the new code had already landed. Report it and carry on.
         if ($selfheal.Code -ne 0) {
-            $finalCode = 9
-            $finalMsg = "Post-update runtime verification FAILED. The Desktop bundle is missing critical files (icudtl.dat / resources.pak / locales / app.asar / unpacked assets). A repack has been scheduled in 5 minutes; if it does not recover, run `hermes debug share` in a terminal."
-            Write-HandoffLog $finalMsg
-            exit $finalCode
+            Add-Followup "selfheal-verify: exit $($selfheal.Code)" "post-update runtime-file verification could not run (the update itself succeeded). If Hermes does not start normally, run 'hermes desktop --force-build' in a terminal to rebuild it." -Manual
         }
     }
 
