@@ -11,8 +11,12 @@
  * electron/backend-health.ts) and the renderer's boot await (src/lib/with-timeout.ts) are both
  * this value: the renderer must out-wait main, or it flips to "not connected" and re-drives boot
  * while main is still mid-wait (#63454).
+ *
+ * 300 s out-waits a boot `gateway ensure` client (BOOT_GATEWAY_ENSURE_CLIENT_TIMEOUT_MS in
+ * electron/fork-boot-budget.ts), which needs more than the old 60 s protocol default: a cold start
+ * after a reboot measured ~142 s on Windows.
  */
-export const BACKEND_BOOT_WAIT_TIMEOUT_MS = 180_000
+export const BACKEND_BOOT_WAIT_TIMEOUT_MS = 300_000
 
 /**
  * The renderer's wait for each bounded step of a source switch, sized for the cold dial of an SSH

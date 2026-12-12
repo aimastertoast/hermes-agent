@@ -1,5 +1,6 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 
+import { BOOT_GATEWAY_ENSURE_ARGS, BOOT_GATEWAY_ENSURE_CLIENT_TIMEOUT_MS } from './fork-boot-budget'
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
 import { createHermesCloudRuntime, lateCloudTokenRoute, registerHermesCloudIpc } from './hermes-cloud-runtime'
 import type { GatewayEndpoint } from './local-gateway'
@@ -11177,6 +11178,7 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false) {
     }
 
     const backendArgs = ['gateway', 'ensure', '--json']
+    backendArgs.push(...BOOT_GATEWAY_ENSURE_ARGS)
 
     // Pin the desktop's chosen profile via the global --profile flag. This is
     // deterministic (it wins over the sticky ~/.hermes/active_profile file) and
@@ -11247,6 +11249,7 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false) {
 
     const connection = await ensureLocalGateway(
       await preflightGateway.prepare(setup.backend, primaryProfile, {
+        ensureOptions: { timeoutMs: BOOT_GATEWAY_ENSURE_CLIENT_TIMEOUT_MS },
         onBefore: () => advanceBootProgress(DEFAULT_PLUGINS_BOOT_PHASE, DEFAULT_PLUGINS_BOOT_MESSAGE, 45),
         onAfter: async () => { localBackendLifecycle.assertCanStart(); backendConnectionState.assertCurrentAttempt(connectionAttempt); await advanceBootProgress('backend.starting', 'Starting Hermes gateway...', 55) }
       }),
