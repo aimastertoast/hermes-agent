@@ -145,6 +145,14 @@ interface PetSpriteProps {
   stateOverride?: PetState
   /** Force a concrete row name from `info.stateRows` (e.g. `running-right`). */
   rowOverride?: string
+  /**
+   * Opt into the CPU-backed canvas path (`willReadFrequently`).
+   *
+   * Only the pop-out overlay needs it: it samples the sprite's alpha under the cursor for
+   * per-pixel click-through. A CPU-backed canvas is software-rasterized, and every draw then
+   * invalidates the whole window — the in-window pet must stay GPU-backed.
+   */
+  pixelReadback?: boolean
 }
 
 /**
@@ -158,7 +166,7 @@ interface PetSpriteProps {
  * with `memo`, this component effectively never re-renders after mount until
  * the pet itself changes.
  */
-function PetSpriteImpl({ info, zoom = 1, stateOverride, rowOverride, pauseWhenUnfocused = false }: PetSpriteProps) {
+function PetSpriteImpl({ info, zoom = 1, stateOverride, rowOverride, pauseWhenUnfocused = false, pixelReadback = false }: PetSpriteProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const stateRef = useRef<PetState>($petState.get())
   const overrideRef = useRef<PetState | undefined>(stateOverride)
@@ -212,9 +220,10 @@ function PetSpriteImpl({ info, zoom = 1, stateOverride, rowOverride, pauseWhenUn
       return
     }
 
-    // willReadFrequently: the pop-out overlay samples this canvas's alpha under
-    // the cursor (per-pixel click-through), so opt into the CPU-readback path.
-    const ctx = canvas.getContext('2d', { willReadFrequently: true })
+    // willReadFrequently keeps the canvas on the CPU. The pop-out overlay samples this canvas's
+    // alpha under the cursor (per-pixel click-through), so it opts in. A CPU-backed canvas is
+    // software-rasterized: every draw invalidates the whole window, so the in-window pet does not.
+    const ctx = canvas.getContext('2d', pixelReadback ? { willReadFrequently: true } : undefined)
 
     if (!ctx) {
       return
@@ -400,7 +409,7 @@ function PetSpriteImpl({ info, zoom = 1, stateOverride, rowOverride, pauseWhenUn
       pauseController?.dispose()
       unsubState()
     }
-  }, [image, frameW, frameH, frames, framesByState, framesByRow, loopMs, backingW, backingH, rows, pauseWhenUnfocused])
+  }, [image, frameW, frameH, frames, framesByState, framesByRow, loopMs, backingW, backingH, rows, pauseWhenUnfocused, pixelReadback])
 
   return (
     <canvas

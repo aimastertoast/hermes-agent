@@ -19,6 +19,9 @@ from persistence.sqlite._holder import ReadHolder, StoreHolder
 
 logger = logging.getLogger("hermes_state")
 
+# A lineage walk stops here: a chain longer than this is a cycle, not a conversation.
+_LINEAGE_MAX_HOPS = 200
+
 
 _COOLDOWN_ROW_SQL = (
     "SELECT compression_failure_cooldown_until, compression_failure_error FROM sessions WHERE id = ?"
@@ -746,6 +749,36 @@ def _is_compression_child_row(holder: ReadHolder, child: dict[str, Any]) -> bool
         return False
     parent = get_session(holder, parent_id)
     return bool(parent and parent.get("end_reason") == "compression")
+
+
+# The backward compression edge: the parent whose row ended ``compression`` and whose child carries no
+# fork marker naming it. The same rule ``_is_compression_child_row`` decides, in SQL, so a narrow read
+# cannot drift from it.
+_BACKWARD_PARENT_SQL = ("SELECT p.id FROM sessions c JOIN sessions p ON p.id = c.parent_session_id "
+                         "WHERE c.id = ? AND p.end_reason = 'compression'\n"
+                         + _non_continuation_child_sql("c.", "p.id"))
+
+
+def get_compression_ancestors_backward(holder: ReadHolder, session_id: str) -> list[str]:
+    """*session_id* plus the sessions it continues by compression, walked BACKWARD.
+
+    The gateway's roster read walks this chain on every poll of every open session. Reading it
+    through the session row (``get_session``) costs a prompt/tool JOIN and a tool-pin decode per hop,
+    and the parent's own row is read again for the verdict; this walks it on the narrow edge query
+    instead — one indexed row per hop, no row-wide decode.
+    """
+    if not session_id:
+        return []
+    ids, seen, current = [session_id], {session_id}, session_id
+    while len(ids) < _LINEAGE_MAX_HOPS:
+        row = holder._read_one(_BACKWARD_PARENT_SQL, (current,))
+        parent = row["id"] if row else None
+        if not parent or parent in seen:
+            break
+        ids.append(parent)
+        seen.add(parent)
+        current = parent
+    return ids
 
 
 def get_compression_lineage(holder: ReadHolder, session_id: str) -> list[str]:

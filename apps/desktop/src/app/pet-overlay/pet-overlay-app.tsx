@@ -435,7 +435,7 @@ export function PetOverlayApp() {
           <PetBubble />
         </div>
         <div style={{ lineHeight: 0, position: 'relative' }}>
-          <PetSprite info={info} pauseWhenUnfocused={false} />
+          <PetSprite info={info} pauseWhenUnfocused={false} pixelReadback />
 
           {/* Hearts on the popped-out pet — identical to in-window. */}
           <PetHeartField

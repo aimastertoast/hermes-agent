@@ -165,7 +165,7 @@ def _skin_sig() -> tuple[str, float | None]:
     their name moves; a user skin's mtime lets an in-place color edit repaint too."""
     from hermes_cli.skin_engine import configured_skin_name
 
-    name = configured_skin_name(_load_cfg())
+    name = configured_skin_name(_load_cfg_shared())
     try:
         return name, (_watcher_home() / "skins" / f"{name}.yaml").stat().st_mtime
     except OSError:
@@ -407,7 +407,7 @@ def _active_pet():
 
 def _pet_sig() -> tuple:
     """(slug, spritesheet revision, scale) of the active pet — ("off",) when none."""
-    display = _load_cfg().get("display") or {}
+    display = _load_cfg_shared().get("display") or {}
     pet_cfg = display.get("pet") if isinstance(display.get("pet"), dict) else {}
     if not pet_cfg or not is_truthy_value(pet_cfg.get("enabled"), default=False):
         return ("off",)
@@ -532,6 +532,8 @@ def _watched_homes() -> tuple[Path, ...]:
 _RESOLVED_PATHS_MAX = 256
 _resolved_paths_cache: dict[str, Path] = {}
 _watched_homes_cache: tuple[tuple, dict[str, Path]] | None = None
+_STORE_LOCATION_MAX = 256
+_store_location_cache: dict[str, Path | None] = {}
 
 
 def _resolve_path_cached(path: Path) -> Path:
@@ -547,6 +549,24 @@ def _resolve_path_cached(path: Path) -> Path:
         _resolved_paths_cache.clear()
     _resolved_paths_cache[key] = resolved
     return resolved
+
+
+def _store_location_for_home(home: Path) -> Path | None:
+    """The store file for *home*'s profile, resolved once per home path (bounded cache).
+
+    ``profile_scope()`` re-resolves the home (realpath + stat) on every call, and the watcher
+    rebuilds every watched profile's store location on every tick — that resolution was a
+    measurable share of the gateway's idle CPU. The path only moves when the home does.
+    """
+    key = str(home)
+    if key in _store_location_cache:
+        return _store_location_cache[key]
+    from persistence_assembly import profile_scope, store_location
+    location = store_location(profile_scope(home=home))
+    if len(_store_location_cache) >= _STORE_LOCATION_MAX:
+        _store_location_cache.clear()
+    _store_location_cache[key] = location
+    return location
 
 
 def _profile_name_for_watched_home(home: Path, launch_home: Path, launch_resolved: Path | None = None) -> str:
@@ -592,6 +612,7 @@ def _reset_change_notice_state() -> None:
     _change_notice_log.reset()
     _change_backoff.clear()
     _resolved_paths_cache.clear()
+    _store_location_cache.clear()
     _watched_homes_cache = None
 
 
@@ -603,12 +624,11 @@ def _sessions_sig():
     change signal. Hashing only those rows avoids false Desktop refreshes from
     unrelated state.db writes such as gateway heartbeats.
     """
-    from persistence_assembly import profile_scope, store_location
     from tui_gateway.change_notice_log import ProfileSessionSig
 
     sigs: dict[str, ProfileSessionSig] = {}
     for profile, root in _watched_profile_homes().items():
-        location = store_location(profile_scope(home=root))
+        location = _store_location_for_home(root)
         db_identity = None if location is None else _db_identity(location)
         content_sig = None if location is None else _session_db_content_sig(location)
         sigs[profile] = ProfileSessionSig(
@@ -785,15 +805,15 @@ def _groups_sig() -> dict:
     from functools import partial
 
     from gateway.hosted_rooms import default_db_path
-    from persistence_assembly import profile_scope, store_location
+    from hermes_constants import get_hermes_home
     from tui_gateway.hosted_room_service import live_room_services
     services = live_room_services()
     # Each file with how it is read: a served home's own store, the install's shared room store through the
     # active home, and each room service's store through its own handle; a store with no file is skipped.
     stores = {_resolve_path_cached(Path(path)): reader for path, reader in (
         *((location, (location, "profile"))
-          for location in (store_location(profile_scope(home=root)) for root in _watched_homes())),
-        (default_db_path(), (store_location(profile_scope()), "shared")),
+          for location in (_store_location_for_home(root) for root in _watched_homes())),
+        (default_db_path(), (_store_location_for_home(get_hermes_home()), "shared")),
         *((service.db_path, (service.store, service.placement)) for service in services)) if reader[0] is not None}
     rooms: dict[str, list] = {}
     for store, (target, placement) in stores.items():

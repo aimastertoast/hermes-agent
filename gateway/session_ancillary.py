@@ -621,12 +621,9 @@ def _compression_lineage(db, session_id):
     from persistence_assembly import Persistence
     ids, current = {session_id}, session_id
     if isinstance(db, Persistence):
-        row = db.sessions.get(current)
-        while row and db.lineage.is_compression_child(row) and row.parent_session_id not in ids and len(ids) < 200:
-            current = row.parent_session_id
-            ids.add(current)
-            row = db.sessions.get(current)
-        return frozenset(ids)
+        # The narrow backward walk: one edge query per hop, where the session row's prompt/tool
+        # JOIN and tool-pin decode cost ~10x more and every polled session paid them.
+        return frozenset(db.lineage.compression_ancestors_backward(current))
     is_child, get = getattr(db, '_is_compression_child_row', None), getattr(db, 'get_session', None)
     if callable(is_child) and callable(get):
         row = get(current)
