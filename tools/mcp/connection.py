@@ -1606,6 +1606,19 @@ def _apply_sse_event_size_floor(transport_mod=None) -> None:
     transport_mod._make_mcp_body_cap_transport = _capped
 
 
+# The lazy-MCP manifest floor lives in a fork-owned module because the TTL
+# semantics it changes are upstream's (``tools.mcp.schema.get_cached_entry``).
+# It is applied HERE, at import time, because this module is imported by
+# ``tools.mcp.manager`` before any server is registered -- the swap has to be
+# in place before the first lazy lookup.
+try:
+    from tools.mcp.fork_lazy_cache import apply_lazy_cache_ttl_floor as _apply_lazy_cache_ttl_floor
+
+    _apply_lazy_cache_ttl_floor()
+except Exception:  # pragma: no cover -- never brick MCP for a compat shim
+    logger.debug("Lazy MCP manifest floor not applied", exc_info=True)
+
+
 def sdk_httpx():
     """Return the httpx module used by mcp 2.x (httpx2), falling back to httpx if absent."""
     global _SDK_HTTPX_MOD
