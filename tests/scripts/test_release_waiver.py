@@ -123,7 +123,7 @@ def _inspect_for(run_status: str, jobs: list[dict]):
     def inspect(command):
         calls.append(command)
         if command[:3] == ["gh", "run", "list"]:
-            return json.dumps([{"databaseId": RUN_ID, "url": "https://example.test/runs/777", "headBranch": "main",
+            return json.dumps([{"databaseId": RUN_ID, "url": "https://example.test/runs/777", "headBranch": "main", "event": "workflow_dispatch",
                                 "headSha": "0" * 40, "displayTitle": "Stable release rc.1-v0.22.1",
                                 "status": run_status}])
         if command[:3] == ["gh", "api", "user"]:
@@ -231,6 +231,20 @@ def test_a_waived_run_that_ends_red_is_green_for_publication_only_while_every_re
     assert state({**green, CI_JOB: "failure"}) == "green"
     assert state({**green, "Build signed release candidates (win32-x64) / bundled win32-x64 (sign)": "failure"}) == "burned"
     assert state({**green, "Stable release is green": "failure"}) == "burned"
+
+
+def test_a_red_best_effort_job_never_blocks_the_auto_waive_of_a_flaky_leg():
+    # Prepare <os> leg inputs is continue-on-error: the legs need it but run whatever it did, so
+    # its red hides no test. A network blip there plus one flaky leg stays auto-waivable.
+    prepare = "Install and update E2E / Prepare macos leg inputs"
+    jobs = {"Install and update E2E / Expand combinations": "success", prepare: "failure",
+            GATE: "failure", LEG: "failure", **_source_legs("success")}
+    excused, blocking = waiver.auto_waive(jobs)
+    assert blocking == {} and excused["install-e2e"].legs == (LEG,)
+    assert waiver.verdicts(jobs, [], RUN_ID)[prepare].verdict is waiver.Verdict.ADVISORY
+    # Red on its own (every leg passed) it is no failed test either.
+    assert waiver.failed_tests({prepare: "failure", LEG: None}) == []
+    assert waiver.auto_waive({prepare: "failure", **_source_legs("success")}) == ({}, {})
 
 
 def test_only_an_executed_leg_is_waivable_and_its_lanes_gate_is_excused_only_alongside_it():

@@ -17,7 +17,7 @@ from typing import Iterable
 from urllib.parse import unquote, urlsplit
 
 from hermes_cli.update_channel import STABLE_TAG_RE
-from scripts.releases import failure_report, lanes as lane_set, waiver
+from scripts.releases import failure_report, lanes as lane_set, resume, waiver
 from scripts.releases.desktop_targets import MANIFEST_TARGETS
 from scripts.releases.draft_warning import strip_draft_warning
 from scripts.releases.versioning import parse_attempt_ref, tag_record
@@ -177,9 +177,14 @@ def require_success(needs: dict, required: list[str]) -> None:
         raise ValueError("Release blocked: " + ", ".join(failures))
 
 
-# Each signed-package upgrade arm and the transitions job that plans it.
+# Each packaged arm (and windows-packaged-wait) runs on its planner's "is there an OLD" decision;
+# the Windows arm starts at admit, so windows-baseline (not transitions-win32) is its planner.
 PACKAGED_BY = {"macos-packaged-arm64": "transitions-darwin-arm64",
-               "windows-packaged": "transitions-win32"}
+               "windows-packaged": "windows-baseline",
+               "windows-packaged-wait": "windows-baseline"}
+# A planner's `baseline` output that skips its upgrade arm: no published OLD (`none`), or an
+# OLD whose in-app update cannot work in the acceptance (`not-applicable`, windows_baseline).
+NO_UPGRADE_ARM = frozenset({"none", "not-applicable"})
 
 
 def gate_expectations(required: list[str], lanes: Iterable[str], policy: str = "stable") -> dict:
@@ -195,11 +200,13 @@ def require_gate(needs: dict, required: list[str], *, lanes: Iterable[str], poli
         raise ValueError("Invalid required-job list")
     expected = gate_expectations(required, lanes, policy)
     for packaged, planner in PACKAGED_BY.items():
-        # Without a published baseline there is no OLD package, so the planner
-        # skips the upgrade arm. Only that planner's own successful output can excuse it.
+        # Without a published baseline there is no OLD package, and an OLD that cannot update
+        # in-app is not applicable (windows_baseline), so the planner skips the upgrade arm.
+        # Only that planner's own successful output can excuse it, and then the arm must really
+        # have been skipped: a run arm is not read as a pass for an arm that did not apply.
         planned = needs.get(planner, {})
         if (expected.get(packaged) == "success" and planned.get("result") == "success"
-                and (planned.get("outputs") or {}).get("baseline") == "none"):
+                and (planned.get("outputs") or {}).get("baseline") in NO_UPGRADE_ARM):
             expected[packaged] = "skipped"
     failures = [f"{name}={needs.get(name, {}).get('result', 'missing')} (expected {want})"
                 for name, want in expected.items() if needs.get(name, {}).get("result") != want]
@@ -688,10 +695,34 @@ def claim_run_title(claim_tag: str) -> str:
     return f"{prefix} release {claim_tag}"
 
 
+CONTROLLER_PATH = f".github/workflows/{CONTROLLER_WORKFLOW}"
+# Stable Release moved to the default-branch controller on 2026-10-14 (667e6639af). Runs
+# created before then sat on the claim tag at the claim commit.
+CONTROLLER_MOVED = "2026-10-15T00:00:00Z"
+
+
+def is_controller_dispatch(*, event: str | None, path: str | None, head_branch: str | None) -> bool:
+    """A ``workflow_dispatch`` run of the controller workflow on the default branch: reviewed code."""
+    return event == "workflow_dispatch" and path == CONTROLLER_PATH and head_branch == CONTROLLER_BRANCH
+
+
 def is_claim_run(*, title: str | None, head_branch: str | None, head_sha: str | None,
+                 event: str | None, path: str | None, created_at: str | None,
                  claim_tag: str, commit: str) -> bool:
-    """A Stable Release run for this claim. Runs started before the controller moved sat on the tag."""
-    return title == claim_run_title(claim_tag) or (head_branch == claim_tag and head_sha == commit)
+    """A Stable Release run for this claim that only reviewed code can have produced.
+
+    Only a ``workflow_dispatch`` of the controller workflow counts, and only from the default
+    branch (by its run-name): a run dispatched from any other branch runs that branch's
+    workflow, which can claim the run-name and pass any job, so it never decides a claim or
+    feeds a retry. Runs created before the controller moved sat on the claim tag at the claim
+    commit. ``path`` is the run's workflow file, ``created_at`` its ISO-8601 UTC creation time.
+    """
+    if event != "workflow_dispatch" or path != CONTROLLER_PATH:
+        return False
+    if is_controller_dispatch(event=event, path=path, head_branch=head_branch):
+        return title == claim_run_title(claim_tag)
+    return (head_branch == claim_tag and head_sha == commit
+            and isinstance(created_at, str) and created_at < CONTROLLER_MOVED)
 
 
 def check_controller(env: dict) -> None:
@@ -887,6 +918,9 @@ def admit(env: dict) -> None:
     elif (release.get("tagName") != admitted["claim_tag"] or release.get("isDraft") is not True
             or release.get("isPrerelease") is not False or not isinstance(release.get("databaseId"), int)):
         raise ValueError("Stable claim must already own one non-prerelease draft")
+    # A retry (release.py retry) takes earlier runs' verified results for the jobs before its
+    # stage: their run flags turn off here and `reused` tells the gates to read them as passed.
+    retry = resume.admit_resume(env, admitted, lane_set.jobs_to_run(admitted["lanes"], policy), output)
     emit({
         "claim-tag": admitted["claim_tag"], "claim-object": admitted["claim_object"],
         "tag": admitted["tag"], "commit": admitted["commit"], "version": admitted["version"],
@@ -896,7 +930,8 @@ def admit(env: dict) -> None:
         # `lanes` is every lane's flag; `jobs` is every lane-controlled job's run flag. Each
         # job's `if` reads `jobs`, so the lane table is the only place that says what runs.
         "lanes": lane_set.flags(admitted["lanes"]),
-        "jobs": lane_set.jobs_to_run(admitted["lanes"], policy),
+        "jobs": retry.pop("jobs"),
+        **retry,
         # Whether the policy's publication job waits for acceptance (every suite green) or only
         # for the accepted candidate. Always true for a stable release; a canary or commit claim
         # chooses.
@@ -904,6 +939,10 @@ def admit(env: dict) -> None:
         # A commit build's baked bundle defaults (claim bundleEnv); empty for every release.
         "bundle-env": json.dumps(admitted.get("bundle_env") or {}, sort_keys=True),
     }, env)
+    if retry["reused-from-run"]:
+        summary(f"## Retry from {env['RESUME_FROM']} reusing run {retry['reused-from-run']}\n"
+                f"Reused: {', '.join(json.loads(retry['reused'])) or 'nothing'}\n"
+                f"Test overlay: {retry['test-commit'] or 'none'}\n", env)
     summary(
         f"## {policy.capitalize()} candidate {admitted['claim_tag']}\nCommit: {admitted['commit']}\n"
         f"Version: {admitted['version']}\nPayload tag: {admitted['tag']}\n"
@@ -961,6 +1000,15 @@ def verify(env: dict, run=output) -> None:
     emit(outputs, env)
 
 
+def transition_manifest_url(base: str, archive: str, target: str) -> str:
+    """Where transitions stages one target's OLD->NEW manifest (immutable per attempt archive).
+
+    windows-baseline names this URL before the build exists, so the early-started Windows leg
+    knows where its NEW half will appear.
+    """
+    return f"{base}/releases/tag/{archive}/acceptance-{target.replace('/', '-')}.json"
+
+
 def _stage_transition(env: dict, archive: str, base: str, row: dict) -> dict:
     from scripts.releases.r2 import put
 
@@ -969,7 +1017,7 @@ def _stage_transition(env: dict, archive: str, base: str, row: dict) -> dict:
     file = Path(env["RUNNER_TEMP"]) / name
     file.write_text(json.dumps(transition), encoding="utf-8")
     put(tag=archive, key=name, file=str(file), immutable=True)
-    url = f"{base}/releases/tag/{archive}/{name}"
+    url = transition_manifest_url(base, archive, row["target"])
     if read_manifest(url) != transition:
         raise ValueError("Transition manifest read-back mismatch")
     return {"arch": transition["arch"], "manifest": url, "old": transition["old"]["tag"],
@@ -1035,6 +1083,60 @@ def transitions(env: dict) -> None:
     emit({**matrices, "baseline": "published"}, env)
 
 
+def windows_baseline(env: dict) -> None:
+    """Plan the Windows upgrade legs from the published baseline alone, right after admit.
+
+    OLD is an already-published release, so each leg can install it and seed its state while the
+    builds run; only NEW waits for transitions-win32, which stages each leg's manifest at the URL
+    emitted here. The same baseline rule as `transitions` decides whether there is an OLD at all,
+    and the leg refuses a staged manifest whose OLD differs from the row pinned here. An OLD
+    without the package-update drain plans no legs (`not-applicable`, old_has_update_drain).
+    """
+    _tag, _commit, claim = stable_context(env)
+    base = env["CLOUDFLARE_R2_PUBLIC_URL"].rstrip("/")
+    archive = claim["claim_tag"]
+    previous = _published_baseline(env, base)
+    if previous is None or not baseline_covers(previous, "win32-bundle", base):
+        emit({"windows": {"include": []}, "baseline": "none"}, env)
+        return
+    old = validate_candidates(previous, previous["tag"], previous["commit"], base,
+                              archive=previous["archive"])
+    if not old_has_update_drain(previous["commit"]):
+        _skip_not_applicable(env, f"skipped: OLD {previous['tag']} lacks the update drain (#168133); "
+                                  "v1.0.0-v1.0.2 cannot update in-app while its gateway runs")
+        return
+    rows = [{"arch": old[target]["arch"], "id": target.replace("/", "-"), "old": old[target]["tag"],
+             "old_row": old[target], "manifest": transition_manifest_url(base, archive, target)}
+            for target in RECEIPT_TARGETS["win32-bundle"]]
+    emit({"windows": {"include": rows}, "baseline": "published"}, env)
+
+
+# Before #168133 a packaged Windows app quits for an in-app update while the gateway `gateway
+# ensure` started keeps running from inside the package, so Windows refuses the swap (0x80073D02).
+# The swap runs OLD's code, so no NEW can fix it, and stopping that gateway by hand is user
+# advice, not a test of the update path. An OLD without the drain is therefore not an upgrade
+# arm to run: decided from OLD's own release tree, before any runner installs it.
+UPDATE_DRAIN_MODULE = "hermes_cli/windows_package_update_gateways.py"
+
+
+def old_has_update_drain(commit: str) -> bool:
+    """Whether the release commit's tree ships the package-update gateway drain.
+
+    The planner's checkout has the full history (fetch-depth 0), so a published release commit
+    is present; one that is not fails the planner, which blocks rather than skipping unread.
+    """
+    return bool(output(["git", "ls-tree", "--name-only", commit, "--", UPDATE_DRAIN_MODULE]))
+
+
+def _skip_not_applicable(env: dict, reason: str) -> None:
+    print(f"::notice title=Windows signed-package acceptance not applicable::{reason}")
+    summary = env.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write(f"Windows signed-package acceptance {reason}\n")
+    emit({"windows": {"include": []}, "baseline": "not-applicable"}, env)
+
+
 # The candidate manifest is written after the smokes (decision 23): each native
 # smoke runs as its own top-level desktop-bundle-smoke.yml call in parallel with
 # bundle assembly and upgrade acceptance, so a failed smoke leaves no accepted
@@ -1058,6 +1160,7 @@ def candidate_manifest(env: dict) -> None:
     needs = json.loads(env.get("RELEASE_NEEDS", "{}"))
     if not isinstance(needs, dict):
         raise ValueError("Candidate call results must be a needs object")
+    needs = resume.apply_reuse(needs)
     tag, commit, claim = stable_context(env)
     lanes = claim["lanes"]
     if not lane_set.has_bundles(lanes):
@@ -1290,7 +1393,8 @@ def gate(required: list[str], env: dict, run=output, *, read_log=None) -> None:
     With ``FAILURE_REPORT_DIR`` set (the acceptance gate), any red required job also writes
     the failure report (scripts/releases/failure_report.py) there and to the job summary.
     """
-    observed = json.loads(env["RELEASE_NEEDS"])
+    # A retry's reused jobs skipped here; admission verified their earlier results.
+    observed = resume.apply_reuse(json.loads(env["RELEASE_NEEDS"]))
     policy = env.get("POLICY") or "stable"
     needs, notes = observed, []
     stable_claim = policy == "stable" and bool(env.get("RELEASE_CLAIM_TAG"))
@@ -1320,9 +1424,13 @@ def _failure_report(env: dict, rows: list[dict], jobs: dict, recorded: list[dict
     lost = failure_report.lost_coverage(jobs)
     claim_tag = env["RELEASE_CLAIM_TAG"]
     version = (parse_attempt_ref(claim_tag) or ("X.Y.Z", 0))[0]
+    # A retry's reused jobs skipped in this run and are not red; name them so the reader knows
+    # their verdict is the earlier run's.
+    reused = resume.reused_jobs(json.loads(env["RELEASE_NEEDS"]))
     text = failure_report.markdown(
         failures, title=f"Stable release failure report: {claim_tag} (run {run_id})", auto=auto, lost=lost,
-        publish_hint=f"Read it, then `python scripts/release.py publish --version {version} --accept-waived`.")
+        publish_hint=f"Read it, then `python scripts/release.py publish --version {version} --accept-waived`.",
+        reused=reused)
     failure_report.write(env["FAILURE_REPORT_DIR"], text, failure_report.document(
         failures, run_id=run_id, run_attempt=int(env.get("GITHUB_RUN_ATTEMPT") or 1), claim_tag=claim_tag,
         auto=auto, blocking=blocking, lost=lost))
@@ -1341,9 +1449,11 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> None:
         stage_receipt(env, argv[2])
         return
     commands = {"admit": admit, "verify": verify, "transitions": transitions,
+                "windows-baseline": windows_baseline,
                 "candidate-manifest": candidate_manifest, "complete": complete}
     if len(argv) != 1 or argv[0] not in commands:
-        raise ValueError("Expected admit, verify, gate, transitions, candidate-manifest, stage-receipt or complete")
+        raise ValueError("Expected admit, verify, gate, transitions, windows-baseline, candidate-manifest, "
+                         "stage-receipt or complete")
     commands[argv[0]](env)
 
 
