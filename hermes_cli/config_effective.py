@@ -60,14 +60,16 @@ def _record_parsed_user_raw(config_path: Path, path_key: str, user_sig: tuple[An
 
 def _store_effective_cache(path_key: str, cache_sig: Optional[tuple[Any, ...]], effective: dict[str, Any],
                            env_snapshot: dict[str, Any], root_is_mapping: Optional[bool],
-                           recovered: bool, backup: bool) -> None:
+                           recovered: bool, backup: bool, *, shared: bool = False) -> None:
     if not backup:
         return
     # A recovered result is never cached under the corrupt file's signature: a later
     # ``fail_closed`` caller must still see the parse error, not a cache hit.
     if cache_sig is not None and not recovered:
+        # A shared read hands its object to read-only callers, so the cache keeps THAT object and
+        # every shared reader sees the same one. A normal read gets a copy of it instead.
         _EFFECTIVE_CACHE[path_key] = (
-            *cache_sig, copy.deepcopy(effective), env_snapshot, root_is_mapping,
+            *cache_sig, effective if shared else copy.deepcopy(effective), env_snapshot, root_is_mapping,
         )
     else:
         _EFFECTIVE_CACHE.pop(path_key, None)
@@ -87,18 +89,22 @@ def _effective_cache_hit(
     return cached[n], cached[n + 1], cached[n + 2]
 
 
-def _unlocked_effective_hit(config_path: Path, path_key: str, fail_closed: bool) -> Optional[dict[str, Any]]:
+def _unlocked_effective_hit(config_path: Path, path_key: str, fail_closed: bool,
+                            *, shared: bool = False) -> Optional[dict[str, Any]]:
     """A copy of the cached effective config without taking ``_CONFIG_LOCK``, or ``None``.
 
     Same publication contract as ``_load_config_impl``: entries are replaced as whole tuples, so a
     warm read never waits behind another profile's rebuild or a save (#142145). A strict read of a
-    root not yet checked as a mapping returns ``None`` so the locked path re-checks it."""
+    root not yet checked as a mapping returns ``None`` so the locked path re-checks it. A shared
+    read gets the cached object itself (never mutate)."""
     if path_key not in _EFFECTIVE_CACHE or not (cache_sig := _config._load_config_cache_sig(config_path)[1]):
         return None
     if (hit := _effective_cache_hit(path_key, cache_sig)) is None:
         return None
     effective, _, root_is_mapping = hit
-    return None if fail_closed and root_is_mapping is not True else copy.deepcopy(effective)
+    if fail_closed and root_is_mapping is not True:
+        return None
+    return effective if shared else copy.deepcopy(effective)
 
 
 def _effective(raw: dict[str, Any]) -> dict[str, Any]:
@@ -136,7 +142,7 @@ def _recover_user_raw(
 
 @one_override_scope_per_read
 def load_user_config_effective(config_path: Optional[Path] = None, *, fail_closed: bool = False,
-                               backup: bool = True) -> dict[str, Any]:
+                               backup: bool = True, shared: bool = False) -> dict[str, Any]:
     """User ``config.yaml`` → ``${VAR}`` expansion → managed overlay → model-key canonicalization.
     NO ``DEFAULT_CONFIG`` merge: a key absent from the file (and from the managed layer) is absent
     here, so ``{}`` sentinels and presence-sensitive bridges keep working. An absent file is an
@@ -150,7 +156,11 @@ def load_user_config_effective(config_path: Optional[Path] = None, *, fail_close
     Cached on the user + managed file signatures and the values of every referenced env var.
 
     ``backup=False`` skips the last-good copy of the active home's file and leaves the shared
-    caches untouched, so a caller that may only read never suppresses a later default read's backup."""
+    caches untouched, so a caller that may only read never suppresses a later default read's backup.
+
+    ``shared=True`` skips the defensive copy: the result may be the shared cached object, so the
+    caller must never mutate it. For a read-only caller that polls the config, the copy of the
+    whole config costs more than the read itself."""
     from agent.safe_worker_policy import worker_config_snapshot
 
     # A frozen-policy worker is detached from the profile's files: the owner-supplied
@@ -163,7 +173,7 @@ def load_user_config_effective(config_path: Optional[Path] = None, *, fail_close
     if config_path is None:
         config_path = _config.get_config_path()
     path_key = str(config_path)
-    if (warm := _unlocked_effective_hit(config_path, path_key, fail_closed)) is not None:
+    if (warm := _unlocked_effective_hit(config_path, path_key, fail_closed, shared=shared)) is not None:
         return warm
     with _config._CONFIG_LOCK:
         user_sig, cache_sig = _config._load_config_cache_sig(config_path)
@@ -176,7 +186,7 @@ def load_user_config_effective(config_path: Optional[Path] = None, *, fail_close
                     raise TypeError("config.yaml root is not a mapping")
                 if backup:
                     _EFFECTIVE_CACHE[path_key] = (*cache_sig, effective, env_snapshot, True)
-            return copy.deepcopy(effective)
+            return effective if shared else copy.deepcopy(effective)
 
         raw: dict[str, Any] = {}
         recovered = False
@@ -214,7 +224,8 @@ def load_user_config_effective(config_path: Optional[Path] = None, *, fail_close
         effective = _effective(raw)
         # A ``backup=False`` read leaves the shared caches untouched so a later default read of
         # the active home still writes its last-good copy.
-        _store_effective_cache(path_key, cache_sig, effective, env_snapshot, root_is_mapping, recovered, backup)
+        _store_effective_cache(path_key, cache_sig, effective, env_snapshot, root_is_mapping, recovered, backup,
+                               shared=shared)
         return effective
 
 

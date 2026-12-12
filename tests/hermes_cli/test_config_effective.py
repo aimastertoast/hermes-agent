@@ -226,6 +226,25 @@ def test_a_warm_hit_does_not_wait_for_the_config_lock(homes):
     assert load_user_config_effective(cfg_path) == warm
 
 
+def test_a_shared_read_hands_back_the_cached_object_and_a_normal_read_a_copy(homes):
+    """A read-only caller that polls the config must not pay a deepcopy of the whole config.
+
+    The shared read hands back the cached object itself (never mutate it); the normal read keeps
+    handing back a private copy, so its callers stay free to mutate what they get.
+    """
+    home, _ = homes
+    cfg_path = home / "config.yaml"
+    _write(cfg_path, USER_YAML)
+
+    shared = load_user_config_effective(cfg_path, shared=True)
+    again = load_user_config_effective(cfg_path, shared=True)
+    private = load_user_config_effective(cfg_path)
+
+    assert shared is again
+    assert private is not shared
+    assert private == shared
+
+
 def test_a_strict_read_rechecks_a_root_a_lenient_read_cached(homes):
     """A lenient read caches a non-mapping root as ``{}``; the lock-free hit must not hand that
     to a ``fail_closed`` caller, which still gets the root error."""

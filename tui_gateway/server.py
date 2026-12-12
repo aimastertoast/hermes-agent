@@ -882,6 +882,18 @@ def _load_cfg() -> dict:
     return {}
 
 
+def _load_cfg_shared() -> dict:
+    """The same effective config as :func:`_load_cfg`, WITHOUT the defensive copy.
+
+    The result may be the shared cached object: never mutate it. For a read-only caller that polls
+    the config (the watcher's skin and pet signatures), copying the whole config costs more than
+    the read itself."""
+    with contextlib.suppress(Exception):
+        from hermes_cli.config_effective import load_user_config_effective
+        return load_user_config_effective(_active_config_path(), shared=True)
+    return {}
+
+
 def _save_cfg(cfg: dict):
     global _cfg_cache, _cfg_sig, _cfg_path
     from hermes_cli.config import atomic_config_replace

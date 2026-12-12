@@ -254,6 +254,39 @@ def test_new_scope_matching_its_published_baseline_stays_quiet(repo_b_scope, mon
     assert events == []
 
 
+def test_store_locations_are_resolved_once_across_idle_ticks(isolated_watcher, monkeypatch, tmp_path):
+    """Steady-state ticks must not re-resolve each watched profile's store path.
+
+    ``profile_scope()`` re-resolves the home (realpath + stat) on every call, and the watcher
+    rebuilds every watched profile's store location on every tick.
+    """
+    _home, _events = isolated_watcher
+    coder = tmp_path / "profiles" / "coder"
+    coder.mkdir(parents=True)
+    monkeypatch.setattr(server, "_served_profile_homes", {coder})
+
+    import persistence_assembly
+
+    calls = 0
+    real_scope = persistence_assembly.profile_scope
+
+    def counting_scope(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_scope(*args, **kwargs)
+
+    monkeypatch.setattr(persistence_assembly, "profile_scope", counting_scope)
+
+    server._sessions_sig()
+    after_first = calls
+    assert after_first > 0
+
+    for _ in range(10):
+        server._sessions_sig()
+
+    assert calls == after_first
+
+
 def test_watched_profile_homes_reuses_resolved_paths_across_idle_ticks(isolated_watcher, monkeypatch, tmp_path):
     """Steady-state 0.5 s ticks must not re-run ``Path.resolve()`` for unchanged served homes."""
     _home, _events = isolated_watcher

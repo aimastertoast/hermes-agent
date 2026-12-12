@@ -13,7 +13,8 @@ from persistence.conversation.sessions import SessionRecord
 
 from .._backend import SQLiteStore, register_repository
 from ._store.compression import (
-    finalize_orphaned_compression_sessions, get_compression_chain, get_compression_fallback_streak,
+    finalize_orphaned_compression_sessions, get_compression_ancestors_backward, get_compression_chain,
+    get_compression_fallback_streak,
     get_compression_ineffective_count, get_compression_lineage, get_compression_overload_streak,
     get_compression_recovery_deadline, get_compression_tip, get_tool_rotation_root, increment_compression_overload_streak,
     publish_compression_child, reopen_orphaned_compression_session, set_compression_fallback_streak,
@@ -122,6 +123,17 @@ class SQLiteLineageRepository:
         holder = self._store.holder()
         with refusals(holder, session_id):
             return tuple(SessionId(sid) for sid in get_compression_lineage(holder, session_id))
+
+    def compression_ancestors_backward(self, session_id: SessionId) -> tuple[SessionId, ...]:
+        """The session plus the sessions it continues by compression, walked BACKWARD.
+
+        The narrow twin of :meth:`lineage`: the same backward walk, on the edge query alone, for a
+        reader that polls it (the gateway's roster) and must not pay the session row's prompt/tool
+        JOIN and tool-pin decode per hop.
+        """
+        holder = self._store.holder()
+        with refusals(holder, session_id):
+            return tuple(SessionId(sid) for sid in get_compression_ancestors_backward(holder, session_id))
 
     def chain(self, session_id: SessionId) -> tuple[SessionId, ...]:
         holder = self._store.holder()
