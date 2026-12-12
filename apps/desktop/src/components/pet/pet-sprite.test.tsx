@@ -151,6 +151,28 @@ describe('PetSprite RAF scheduling', () => {
     expect(drawImage).toHaveBeenCalledWith(expect.anything(), 0, 0, 16, 16, 0, 0, 32, 32)
   })
 
+  it('keeps the canvas GPU-backed unless a caller needs per-pixel readback', () => {
+    installRaf()
+
+    mount.render(<PetSprite info={INFO} />)
+
+    const getContext = HTMLCanvasElement.prototype.getContext as unknown as ReturnType<typeof vi.fn>
+    const call = getContext.mock.calls.find((args) => args[0] === '2d')
+
+    expect(call?.[1]).not.toMatchObject({ willReadFrequently: true })
+  })
+
+  it('opts into the CPU readback path for callers that sample pixels', () => {
+    installRaf()
+
+    mount.render(<PetSprite info={INFO} pixelReadback />)
+
+    const getContext = HTMLCanvasElement.prototype.getContext as unknown as ReturnType<typeof vi.fn>
+    const call = getContext.mock.calls.find((args) => args[0] === '2d')
+
+    expect(call?.[1]).toMatchObject({ willReadFrequently: true })
+  })
+
   it('cancels pending RAF work while the Electron window is paused and resumes when visible', () => {
     const raf = installRaf()
 
