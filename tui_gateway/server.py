@@ -887,10 +887,15 @@ def _load_cfg_shared() -> dict:
 
     The result may be the shared cached object: never mutate it. For a read-only caller that polls
     the config (the watcher's skin and pet signatures), copying the whole config costs more than
-    the read itself."""
+    the read itself.
+
+    The shared read lives in a fork-owned module: the upstream-owned loader grew a ``shared``
+    keyword for it, and upstream rewrote that file wholesale (2026-12-13), so the fork's change
+    there became a merge conflict that aborted the fork sync and the GUI update. See
+    ``hermes_cli/config_effective_shared.py``."""
     with contextlib.suppress(Exception):
-        from hermes_cli.config_effective import load_user_config_effective
-        return load_user_config_effective(_active_config_path(), shared=True)
+        from hermes_cli.config_effective_shared import load_user_config_effective_shared
+        return load_user_config_effective_shared(_active_config_path())
     return {}
 
 
