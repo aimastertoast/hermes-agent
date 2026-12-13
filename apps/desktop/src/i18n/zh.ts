@@ -247,8 +247,6 @@ export const zhOverrides = {
   },
 
   notifications: {
-    sharedProfileWarning:
-      '另一个 Hermes 安装实例正在使用此配置。两个实例共享此配置的设置和数据，因此更改可能发生冲突。你可以继续使用，也可以在更改前关闭另一个实例。',
     region: '通知',
     hide: '隐藏',
     show: '显示',
@@ -336,6 +334,7 @@ export const zhOverrides = {
       speechFailed: p => `无法朗读回复：${p} 出错。回复仍保留在聊天中；请检查 设置 > 语音。`,
       speechKeyRejected: p => `无法朗读回复：${p} 拒绝了密钥。请在 设置 > 语音 中修复。`,
       speechProviderUnknown: '语音服务商',
+      speechUnavailable: '无法朗读回复：此智能体未设置语音。回复会保留在聊天中。',
       recordingFailed: '语音录制失败',
       sayStopToEnd: phrase => `说“${phrase}”即可结束语音对话。`,
       transcriptionFailed: '语音转写失败',
@@ -3831,6 +3830,9 @@ export const zhOverrides = {
       stopLoopConfirmTitle: '停止循环？',
       stopLoopConfirmBody: '确定要停止此循环吗？',
       dismissLoop: '关闭循环',
+      dismissGoal: '关闭目标',
+      goalIdleHours: hours => `已闲置 ${hours} 小时`,
+      goalIdleDays: days => `已闲置 ${days} 天`,
       loopPromptLabel: '提示词',
       loopCadenceLabel: '节奏',
       loopUntilLabel: '终止条件',
