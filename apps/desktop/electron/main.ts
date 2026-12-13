@@ -1,6 +1,7 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 
 import { BOOT_GATEWAY_ENSURE_ARGS, BOOT_GATEWAY_ENSURE_CLIENT_TIMEOUT_MS } from './fork-boot-budget'
+import { forkCreateRetryingTicketClient } from './fork-ticket-retry'
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
 import { createHermesCloudRuntime, lateCloudTokenRoute, registerHermesCloudIpc } from './hermes-cloud-runtime'
 import type { GatewayEndpoint } from './local-gateway'
@@ -9,8 +10,22 @@ import { closeGatewayTicketBridges, createGatewayTicketResolver } from './local-
 import { looksBinary } from './looks-binary'
 import { createPluginWsUrlHandler } from './plugin-ws-url'
 const localGatewayDials = createLocalGatewayDials()
+// FORK: superseded by the fork client below, which wraps this one with a retry.
+// Upstream's client is left in place so the fork's delta stays a pure insertion.
 configurePythonGatewayTicketClient(createGatewayTicketResolver(
   async () => ensureRuntime(await resolveHermesBackend([]), () => undefined), resolveHermesCwd))
+// FORK: a transient ticket-mint failure is not evidence that the gateway owner is gone.
+// Upstream reads every "Gateway ticket ..." error as a stale owner (local-gateway.ts
+// isStaleLocalGatewayError), forgets the local descriptor and re-runs the whole boot
+// sequence against a gateway that is still alive: 16 re-ensures, 3 real boots, 26-70 s
+// each on 2026-12-13. This client retries the mint once, on a separate helper process,
+// before that error can become a forget-and-re-ensure. A genuine outage still falls
+// through to upstream's path untouched.
+configurePythonGatewayTicketClient(forkCreateRetryingTicketClient({
+  resolveBackend: async () => ensureRuntime(await resolveHermesBackend([]), () => undefined),
+  cwd: resolveHermesCwd,
+  onFailure: failure => rememberLog(`[gateway] ticket mint failed (attempt ${failure.attempt}): ${failure.message}${failure.reason ? ` (${failure.reason})` : ''}`)
+}))
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -536,8 +551,8 @@ import {
   probeCachedConnectionInstallId,
   rememberConnectionInstallId
 } from './registry-backend-identity'
-import { registerRelaunchAfterUpdate } from './relaunch-after-update'
 import { collectRegistrySessionSources } from './registry-session-sources'
+import { registerRelaunchAfterUpdate } from './relaunch-after-update'
 import { releaseHolderRetry } from './release-holder-consent'
 import * as remoteLifecycle from './remote-lifecycle'
 import {
