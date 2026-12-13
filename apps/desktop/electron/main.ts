@@ -1,6 +1,7 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 
 import { BOOT_GATEWAY_ENSURE_ARGS, BOOT_GATEWAY_ENSURE_CLIENT_TIMEOUT_MS } from './fork-boot-budget'
+import { withForkBootBurstTimeoutFloor } from './fork-boot-burst-timeout'
 import { forkCreateRetryingTicketClient } from './fork-ticket-retry'
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
 import { createHermesCloudRuntime, lateCloudTokenRoute, registerHermesCloudIpc } from './hermes-cloud-runtime'
@@ -5123,6 +5124,12 @@ function fetchJson(url, token, options: any = {}) {
         const parsed = new URL(url)
         const client = parsed.protocol === 'https:' ? https : http
         const agent = jsonAgentFor(parsed.protocol, options.freshSocket)
+        // FORK: the boot-burst reads are the ones upstream left on the generic budget (and
+        // /api/model/info on a 5 s budget that is below the backend's OWN 5.0 s probe budget, so
+        // it can never win). Their call sites are upstream-owned and the fork may not edit them,
+        // so the floor is applied here — the one transport chokepoint every REST call passes
+        // through. See fork-boot-burst-timeout.ts.
+        options = withForkBootBurstTimeoutFloor(options, parsed)
         const timeoutMs = resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
 
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
