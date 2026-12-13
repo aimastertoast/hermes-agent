@@ -423,7 +423,6 @@ export function ChatBar({
   freshDraftKey,
   gateway,
   landing,
-  maxRecordingSeconds = 120,
   profile,
   queueSessionKey,
   sessionId,
@@ -443,6 +442,7 @@ export function ChatBar({
   onRemoveAttachment,
   onSteer,
   onSteerHidden,
+  onStartVoiceChat,
   onSubmit: onSubmitProp,
   onTranscribeAudio
 }: ChatBarProps) {
@@ -1399,11 +1399,11 @@ export function ChatBar({
     disabled: composerControlsDisabled,
     focusInput,
     insertText,
-    maxRecordingSeconds,
     // Voice barge-in mid-generation halts the run like the Stop button.
     onInterrupt: haltRun,
     onSteer,
     onSteerHidden,
+    onStartVoiceChat,
     onSubmit,
     onTranscribeAudio,
     // The dictation strip's ↑: the transcript lands in the draft and goes out as this turn. A
