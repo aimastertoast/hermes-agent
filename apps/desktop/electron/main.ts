@@ -2,6 +2,7 @@ import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 
 import { BOOT_GATEWAY_ENSURE_ARGS, BOOT_GATEWAY_ENSURE_CLIENT_TIMEOUT_MS } from './fork-boot-budget'
 import { withForkBootBurstTimeoutFloor } from './fork-boot-burst-timeout'
+import { isInFlightPrimaryBoot, primaryBootInFlight, trackPrimaryBoot } from './fork-primary-boot-single-flight'
 import { forkCreateRetryingTicketClient } from './fork-ticket-retry'
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
 import { createHermesCloudRuntime, lateCloudTokenRoute, registerHermesCloudIpc } from './hermes-cloud-runtime'
@@ -9805,6 +9806,15 @@ async function forgetLocalGatewayDescriptor(profile, request?: { method?: string
       }
     },
     clearPrimary: () => {
+      // Fork: never clear the promise of a boot that is STILL IN FLIGHT. That boot is the
+      // re-ensure this forget asks for; clearing its shared promise made the next startHermes
+      // see "no promise", spawn a rival gateway, and reproduce the spawn storm — three
+      // concurrent ticket-mint failures, three clears, three ~80 s boots (2026-12-14). See
+      // fork-primary-boot-single-flight.ts.
+      if (isInFlightPrimaryBoot(backendConnectionState.getPromise())) {
+        rememberLog(`[gateway] primary boot for "${key}" stays registered while in flight; a stale mint does not reset it`)
+        return
+      }
       const attempt = backendConnectionState.startAttempt()
       attempt.promise = backendConnectionState.getPromise()
       backendConnectionState.clearPromiseForAttempt(attempt)
@@ -11112,6 +11122,20 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false) {
     return existingConnectionPromise
   }
 
+  // Fork: join the primary boot already in flight even when its shared promise was cleared.
+  // Concurrent `forgetLocalGatewayDescriptor` calls clear that promise while the boot it just
+  // re-ensured is still starting, so the check above cannot see it — on 2026-12-14 three
+  // stale ticket mints each cleared the last boot's registration and started a THIRD rival
+  // gateway (seven doomed spawns, kill→ready 123 s instead of ~80 s). The in-flight boot is
+  // the authoritative dial; a second caller waits for it. See
+  // fork-primary-boot-single-flight.ts.
+  const forkInFlightBoot = primaryBootInFlight()
+
+  if (forkInFlightBoot) {
+    rememberLog('[boot] joining the primary gateway boot already in flight; not spawning another')
+    return (await forkInFlightBoot) as never
+  }
+
   // Seed active-profile.json from legacy signals BEFORE the first
   // profile-dependent read (`primaryBackendIsRemote()` on the next line, then
   // `primaryProfileKey()` inside the connection IIFE below). Without this,
@@ -11382,6 +11406,9 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false) {
     )
     throw error
   })
+
+  // Fork: publish this boot as THE in-flight primary boot (see the join above).
+  trackPrimaryBoot(connectionPromise)
 
   backendConnectionState.setPromise(connectionAttempt, connectionPromise)
 
