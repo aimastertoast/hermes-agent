@@ -2,9 +2,8 @@ import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 
 import { BOOT_GATEWAY_ENSURE_ARGS, BOOT_GATEWAY_ENSURE_CLIENT_TIMEOUT_MS } from './fork-boot-budget'
 import { withForkBootBurstTimeoutFloor } from './fork-boot-burst-timeout'
-import { shouldMarkBootRetryable } from './fork-boot-retryable'
 import { isInFlightPrimaryBoot, primaryBootInFlight, trackPrimaryBoot } from './fork-primary-boot-single-flight'
-import { forkCreateRetryingTicketClient } from './fork-ticket-retry'
+import { createForkGatewayTicketClient } from './fork-ticket-client'
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
 import { createHermesCloudRuntime, lateCloudTokenRoute, registerHermesCloudIpc } from './hermes-cloud-runtime'
 import type { GatewayEndpoint } from './local-gateway'
@@ -18,29 +17,15 @@ const localGatewayDials = createLocalGatewayDials()
 configurePythonGatewayTicketClient(createGatewayTicketResolver(
   async () => ensureRuntime(await resolveHermesBackend([]), () => undefined), resolveHermesCwd))
 // FORK: a transient ticket-mint failure is not evidence that the gateway owner is gone.
-// Upstream reads every "Gateway ticket ..." error as a stale owner (local-gateway.ts
-// isStaleLocalGatewayError), forgets the local descriptor and re-runs the whole boot
-// sequence against a gateway that is still alive: 16 re-ensures, 3 real boots, 26-70 s
-// each on 2026-12-13. This client retries the mint once, on a separate helper process,
-// before that error can become a forget-and-re-ensure. A genuine outage still falls
-// through to upstream's path untouched.
-configurePythonGatewayTicketClient(forkCreateRetryingTicketClient({
+// Upstream reads every "Gateway ticket ..." error as a stale owner, forgets the local
+// descriptor and re-ensures against a gateway that is still alive: 16 re-ensures, 3 real
+// boots, 26-70 s each on 2026-12-13. The wiring lives in fork-ticket-client.ts.
+configurePythonGatewayTicketClient(createForkGatewayTicketClient({
   resolveBackend: async () => ensureRuntime(await resolveHermesBackend([]), () => undefined),
   cwd: resolveHermesCwd,
-  onFailure: failure => rememberLog(`[gateway] ticket mint failed (attempt ${failure.attempt}, ${failure.elapsedMs} ms, purpose ${failure.purpose}, endpoint ${failure.endpoint}): ${failure.message}${failure.reason ? ` (${failure.reason})` : ''}`),
-  onBusyOwner: failure => {
-    // The owner answered the probe: it is alive, and its control pipe is saturated. That is
-    // a TRANSIENT fault, but the renderer ends a LOCAL boot failure in the recovery overlay
-    // ("Hermes couldn't start", 2026-12-15) because upstream reads every local failure as
-    // terminal. decideBootRetry reads this through getBootProgress().retryable, so marking
-    // it here is what turns the failure into another boot attempt instead of an overlay.
-    //
-    // Only the boot's OWN mint may say so: the plugin fan-out (32 sockets at once) mints
-    // on the same pipe, and a plugin-only saturation says nothing about the boot.
-    if (shouldMarkBootRetryable(bootProgressState, failure.purpose)) {
-      updateBootProgress({ retryable: true })
-    }
-  }
+  log: rememberLog,
+  readBootProgress: () => bootProgressState,
+  markBootRetryable: () => updateBootProgress({ retryable: true })
 }))
 import crypto from 'node:crypto'
 import fs from 'node:fs'

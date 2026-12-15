@@ -78,8 +78,9 @@ export interface ForkBootProgressState {
  * - no failure is latched: the renderer is already showing the overlay for it, and
  *   re-arming the retry would fight the latched state.
  */
-export function shouldMarkBootRetryable(state: ForkBootProgressState, purpose: string): boolean {
+export function shouldMarkBootRetryable(state: ForkBootProgressState | undefined, purpose: string): boolean {
   if (purpose !== FORK_BOOT_TICKET_PURPOSE) { return false }
+  if (!state) { return false }
   if (state.error) { return false }
   if (typeof state.progress !== 'number') { return false }
 
