@@ -52,6 +52,9 @@ test('the retry mints through a second helper process, not the one that stalled'
   const client = forkCreateRetryingTicketClient({
     resolveBackend: async () => ({ command: 'fake-python', kind: 'python', env: { FOO: 'bar' } }),
     cwd: () => 'C:\\hermes',
+    // The owner probe is a diagnostic of its own: this test counts TICKET helpers, so
+    // the probe is stubbed rather than letting it spawn a third process.
+    probeOwner: async () => ({ state: 'unknown' }),
     delayMs: 0
   })
 
@@ -67,6 +70,9 @@ test('the first attempt alone never starts a second helper', async () => {
   const client = forkCreateRetryingTicketClient({
     resolveBackend: async () => ({ command: 'fake-python', kind: 'python', env: { FOO: 'bar' } }),
     cwd: () => 'C:\\hermes',
+    // The owner probe is a diagnostic of its own: this test counts TICKET helpers, so
+    // the probe is stubbed rather than letting it spawn a third process.
+    probeOwner: async () => ({ state: 'unknown' }),
     delayMs: 0
   })
 

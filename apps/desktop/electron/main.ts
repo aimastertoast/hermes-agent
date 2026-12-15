@@ -2,6 +2,7 @@ import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 
 import { BOOT_GATEWAY_ENSURE_ARGS, BOOT_GATEWAY_ENSURE_CLIENT_TIMEOUT_MS } from './fork-boot-budget'
 import { withForkBootBurstTimeoutFloor } from './fork-boot-burst-timeout'
+import { shouldMarkBootRetryable } from './fork-boot-retryable'
 import { isInFlightPrimaryBoot, primaryBootInFlight, trackPrimaryBoot } from './fork-primary-boot-single-flight'
 import { forkCreateRetryingTicketClient } from './fork-ticket-retry'
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
@@ -26,7 +27,20 @@ configurePythonGatewayTicketClient(createGatewayTicketResolver(
 configurePythonGatewayTicketClient(forkCreateRetryingTicketClient({
   resolveBackend: async () => ensureRuntime(await resolveHermesBackend([]), () => undefined),
   cwd: resolveHermesCwd,
-  onFailure: failure => rememberLog(`[gateway] ticket mint failed (attempt ${failure.attempt}): ${failure.message}${failure.reason ? ` (${failure.reason})` : ''}`)
+  onFailure: failure => rememberLog(`[gateway] ticket mint failed (attempt ${failure.attempt}, ${failure.elapsedMs} ms, purpose ${failure.purpose}, endpoint ${failure.endpoint}): ${failure.message}${failure.reason ? ` (${failure.reason})` : ''}`),
+  onBusyOwner: failure => {
+    // The owner answered the probe: it is alive, and its control pipe is saturated. That is
+    // a TRANSIENT fault, but the renderer ends a LOCAL boot failure in the recovery overlay
+    // ("Hermes couldn't start", 2026-12-15) because upstream reads every local failure as
+    // terminal. decideBootRetry reads this through getBootProgress().retryable, so marking
+    // it here is what turns the failure into another boot attempt instead of an overlay.
+    //
+    // Only the boot's OWN mint may say so: the plugin fan-out (32 sockets at once) mints
+    // on the same pipe, and a plugin-only saturation says nothing about the boot.
+    if (shouldMarkBootRetryable(bootProgressState, failure.purpose)) {
+      updateBootProgress({ retryable: true })
+    }
+  }
 }))
 import crypto from 'node:crypto'
 import fs from 'node:fs'
