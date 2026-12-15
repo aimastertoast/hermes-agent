@@ -53,7 +53,7 @@ export const FORK_BOOT_BURST_PATHS: readonly string[] = [
  *
  * Sized to outlast a cold gateway (the worst measured wait for a burst read behind the
  * gateway's start-up work was 235 s) while staying under the renderer's boot wait
- * (`BACKEND_BOOT_WAIT_TIMEOUT_MS`, 300 s) — the same relationship the cold-boot gateway ensure
+ * (`BACKEND_BOOT_WAIT_TIMEOUT_MS`, 600 s) — the same relationship the cold-boot gateway ensure
  * keeps (`BOOT_GATEWAY_ENSURE_CLIENT_TIMEOUT_MS` in `fork-boot-budget.ts`).
  */
 export const FORK_BOOT_BURST_TIMEOUT_MS = 255_000
