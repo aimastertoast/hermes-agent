@@ -876,6 +876,13 @@ app.include_router(_transfer_routes.router)
 app.include_router(_skills_routes.hub_router)
 app.include_router(_profiles_routes.router)
 app.include_router(_skills_routes.router)
+# The fork's /api/tools/toolsets route (hermes_cli/web_routers/tools_fork.py) shadows
+# upstream's: it resolves the tool registry off the gateway's event loop, so the
+# ~2m registry build cannot stall every other API request. Mounted FIRST, it wins the
+# shared path. Kept as a standalone import so a union merge that duplicates it stays a
+# harmless rebinding.
+from hermes_cli.web_routers import tools_fork as _tools_fork_routes
+app.include_router(_tools_fork_routes.router)
 app.include_router(_tools_routes.router)
 app.include_router(_analytics_routes.router)
 app.include_router(_chat_ws_routes.router)

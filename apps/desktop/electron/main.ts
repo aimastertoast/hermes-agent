@@ -1,7 +1,9 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 
 import { BOOT_GATEWAY_ENSURE_ARGS, BOOT_GATEWAY_ENSURE_CLIENT_TIMEOUT_MS } from './fork-boot-budget'
-import { forkCreateRetryingTicketClient } from './fork-ticket-retry'
+import { withForkBootBurstTimeoutFloor } from './fork-boot-burst-timeout'
+import { isInFlightPrimaryBoot, primaryBootInFlight, trackPrimaryBoot } from './fork-primary-boot-single-flight'
+import { createForkGatewayTicketClient } from './fork-ticket-client'
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
 import { createHermesCloudRuntime, lateCloudTokenRoute, registerHermesCloudIpc } from './hermes-cloud-runtime'
 import type { GatewayEndpoint } from './local-gateway'
@@ -15,16 +17,15 @@ const localGatewayDials = createLocalGatewayDials()
 configurePythonGatewayTicketClient(createGatewayTicketResolver(
   async () => ensureRuntime(await resolveHermesBackend([]), () => undefined), resolveHermesCwd))
 // FORK: a transient ticket-mint failure is not evidence that the gateway owner is gone.
-// Upstream reads every "Gateway ticket ..." error as a stale owner (local-gateway.ts
-// isStaleLocalGatewayError), forgets the local descriptor and re-runs the whole boot
-// sequence against a gateway that is still alive: 16 re-ensures, 3 real boots, 26-70 s
-// each on 2026-12-13. This client retries the mint once, on a separate helper process,
-// before that error can become a forget-and-re-ensure. A genuine outage still falls
-// through to upstream's path untouched.
-configurePythonGatewayTicketClient(forkCreateRetryingTicketClient({
+// Upstream reads every "Gateway ticket ..." error as a stale owner, forgets the local
+// descriptor and re-ensures against a gateway that is still alive: 16 re-ensures, 3 real
+// boots, 26-70 s each on 2026-12-13. The wiring lives in fork-ticket-client.ts.
+configurePythonGatewayTicketClient(createForkGatewayTicketClient({
   resolveBackend: async () => ensureRuntime(await resolveHermesBackend([]), () => undefined),
   cwd: resolveHermesCwd,
-  onFailure: failure => rememberLog(`[gateway] ticket mint failed (attempt ${failure.attempt}): ${failure.message}${failure.reason ? ` (${failure.reason})` : ''}`)
+  log: rememberLog,
+  readBootProgress: () => bootProgressState,
+  markBootRetryable: () => updateBootProgress({ retryable: true })
 }))
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -5122,6 +5123,12 @@ function fetchJson(url, token, options: any = {}) {
         const parsed = new URL(url)
         const client = parsed.protocol === 'https:' ? https : http
         const agent = jsonAgentFor(parsed.protocol, options.freshSocket)
+        // FORK: the boot-burst reads are the ones upstream left on the generic budget (and
+        // /api/model/info on a 5 s budget that is below the backend's OWN 5.0 s probe budget, so
+        // it can never win). Their call sites are upstream-owned and the fork may not edit them,
+        // so the floor is applied here — the one transport chokepoint every REST call passes
+        // through. See fork-boot-burst-timeout.ts.
+        options = withForkBootBurstTimeoutFloor(options, parsed)
         const timeoutMs = resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
 
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -9757,6 +9764,15 @@ async function forgetLocalGatewayDescriptor(profile, request?: { method?: string
       }
     },
     clearPrimary: () => {
+      // Fork: never clear the promise of a boot that is STILL IN FLIGHT. That boot is the
+      // re-ensure this forget asks for; clearing its shared promise made the next startHermes
+      // see "no promise", spawn a rival gateway, and reproduce the spawn storm — three
+      // concurrent ticket-mint failures, three clears, three ~80 s boots (2026-12-14). See
+      // fork-primary-boot-single-flight.ts.
+      if (isInFlightPrimaryBoot(backendConnectionState.getPromise())) {
+        rememberLog(`[gateway] primary boot for "${key}" stays registered while in flight; a stale mint does not reset it`)
+        return
+      }
       const attempt = backendConnectionState.startAttempt()
       attempt.promise = backendConnectionState.getPromise()
       backendConnectionState.clearPromiseForAttempt(attempt)
@@ -11064,6 +11080,20 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false) {
     return existingConnectionPromise
   }
 
+  // Fork: join the primary boot already in flight even when its shared promise was cleared.
+  // Concurrent `forgetLocalGatewayDescriptor` calls clear that promise while the boot it just
+  // re-ensured is still starting, so the check above cannot see it — on 2026-12-14 three
+  // stale ticket mints each cleared the last boot's registration and started a THIRD rival
+  // gateway (seven doomed spawns, kill→ready 123 s instead of ~80 s). The in-flight boot is
+  // the authoritative dial; a second caller waits for it. See
+  // fork-primary-boot-single-flight.ts.
+  const forkInFlightBoot = primaryBootInFlight()
+
+  if (forkInFlightBoot) {
+    rememberLog('[boot] joining the primary gateway boot already in flight; not spawning another')
+    return (await forkInFlightBoot) as never
+  }
+
   // Seed active-profile.json from legacy signals BEFORE the first
   // profile-dependent read (`primaryBackendIsRemote()` on the next line, then
   // `primaryProfileKey()` inside the connection IIFE below). Without this,
@@ -11334,6 +11364,9 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false) {
     )
     throw error
   })
+
+  // Fork: publish this boot as THE in-flight primary boot (see the join above).
+  trackPrimaryBoot(connectionPromise)
 
   backendConnectionState.setPromise(connectionAttempt, connectionPromise)
 

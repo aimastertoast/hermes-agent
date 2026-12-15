@@ -12,11 +12,12 @@
  * this value: the renderer must out-wait main, or it flips to "not connected" and re-drives boot
  * while main is still mid-wait (#63454).
  *
- * 300 s out-waits a boot `gateway ensure` client (BOOT_GATEWAY_ENSURE_CLIENT_TIMEOUT_MS in
+ * 600 s out-waits a boot `gateway ensure` client (BOOT_GATEWAY_ENSURE_CLIENT_TIMEOUT_MS in
  * electron/fork-boot-budget.ts), which needs more than the old 60 s protocol default: a cold start
- * after a reboot measured ~142 s on Windows.
+ * after a reboot measured ~142 s on Windows, and 382 s on 2026-12-14 (default-plugins preflight
+ * + MCP tool discovery for two profiles + platform start + the turn warm-up).
  */
-export const BACKEND_BOOT_WAIT_TIMEOUT_MS = 300_000
+export const BACKEND_BOOT_WAIT_TIMEOUT_MS = 600_000
 
 /**
  * The renderer's wait for each bounded step of a source switch, sized for the cold dial of an SSH

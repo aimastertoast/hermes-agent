@@ -1572,6 +1572,14 @@ def cmd_gateway(args):
 
     gateway_command(args)
 
+    # Fork: a stop issued while Hermes Desktop is running is undone by the Desktop's own
+    # re-ensure (measured 2026-12-14: ✓, then a gateway again 23 s later). Say so instead of
+    # letting the ✓ imply the gateway stays down. No-op for every other verb. See
+    # hermes_cli/gateway_fork_stop.py.
+    from hermes_cli.gateway_fork_stop import note_stop_outcome
+
+    note_stop_outcome(args)
+
 
 def cmd_proxy(args):
     """Local OpenAI-compatible proxy to OAuth providers."""

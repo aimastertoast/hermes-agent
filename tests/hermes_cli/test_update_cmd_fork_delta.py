@@ -121,17 +121,39 @@ WEB_SERVER_TARGET = "hermes_cli/web_server.py"
 WEB_SERVER_MAX_ADDED = 6
 WEB_SERVER_MAX_DELETED = 0
 
-# ``hermes_cli/venv_sync.py`` is upstream's launch path, and the fork adds ONE
-# call there: the Desktop's own commands leave an owed completion tail to
-# ``hermes update`` (the decision lives in the fork-owned
-# ``hermes_cli/update_desktop_tail.py``). An inline tail holds the update lock,
-# and the live marker fences the gateway the Desktop is starting -- the
-# Desktop fenced itself and could not start at all. The delta is a pure
-# insertion, so a routine upstream edit next to it merges cleanly, and the
-# budget keeps it that way.
+# ``hermes_cli/venv_sync.py`` is upstream's launch path, and it is union-listed, so the
+# fork's block there has to be a PURE INSERTION: a changed line is a line upstream has to
+# edit in the same hunk to collide, and the collision aborts ``hermes update`` (the GUI's
+# "Update failed (exit 1)" banner).
+#
+# The fork's Desktop-tail POLICY -- the Desktop's own commands and the gateway's own launch
+# leave an owed source-update tail to ``hermes update``, because an inline tail holds the
+# update lock and the lock's live marker fences the gateway -- lives in the fork-owned
+# ``hermes_cli/venv_sync_fork.py``. What stays in the upstream file is a thin call site.
+#
+# The budget is measured against UPSTREAM's merge base, not against the fork's own pushed
+# base: this is the footprint a union merge has to reconcile, and it does not shrink when
+# the fork pushes. The DELETED budget is 0, and that is the property that matters -- union
+# keeps upstream's line and the fork's block side by side, so a removed upstream line is a
+# duplicate declaration waiting to happen.
 VENV_SYNC_TARGET = "hermes_cli/venv_sync.py"
-VENV_SYNC_MAX_ADDED = 8
+VENV_SYNC_MAX_ADDED = 32
 VENV_SYNC_MAX_DELETED = 0
+
+# ``apps/shared/src/desktop-wait-budgets.ts`` is upstream's shared budget table. The fork's
+# boot budget for the renderer's backend wait lives there: the Desktop waits 600 s for a
+# backend that needs up to 382 s to come up cold (the gateway's own cold boot), and the
+# 15 s default timed out a backend that was alive.
+#
+# The file is deliberately NOT union-listed: the fork CHANGES upstream's constant (a
+# deleted line beside the fork's own). A union merge would keep BOTH ``export const``
+# lines, and TypeScript rejects the duplicate identifier -- a LOUD build failure, not a
+# silent revert (the same reason the ratchet documents for duplicated ``vite.config.ts``
+# keys) -- but a build that breaks on every upstream edit beside it is still worse than
+# one bounded conflict a human resolves.
+DESKTOP_WAIT_BUDGETS_TARGET = "apps/shared/src/desktop-wait-budgets.ts"
+DESKTOP_WAIT_BUDGETS_MAX_ADDED = 8
+DESKTOP_WAIT_BUDGETS_MAX_DELETED = 2
 
 # ``hermes_cli/update_windows_acl.py`` is upstream's ACL-repair step, and the fork's
 # incremental repair (fork-owned module, one call site) replaces the whole-tree walk that
@@ -411,6 +433,48 @@ def _fork_delta(path: str = TARGET) -> tuple[int, int] | None:
             f"{path} does not exist in the merge base {base}: the ratchet would measure "
             f"nothing and pass. Upstream renamed or removed the file, or the target path "
             f"is wrong -- point the ratchet at the file's new name."
+        )
+    result = _git("diff", "--numstat", base, "--", path)
+    assert result.returncode == 0, result.stderr
+    for line in result.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        added, deleted, changed = parts
+        if changed == path and added.isdigit() and deleted.isdigit():
+            return int(added), int(deleted)
+    return (0, 0)
+
+
+@cache
+def _upstream_delta(path: str) -> tuple[int, int] | None:
+    """``(added, deleted)`` for the fork's WHOLE footprint on ``path``, against upstream.
+
+    The base is the merge base of HEAD and ``upstream/main`` -- the point where the fork
+    and upstream last agreed. Upstream's own newer commits are therefore not counted as
+    fork deletions, and what is measured is the footprint a merge has to reconcile: the
+    lines the fork ADDS to upstream's file, and the lines it REMOVES.
+
+    This is the measure the union merge cares about, and it is stable: committing or
+    pushing the fork's own work does not change it, while ``_fork_delta`` (measured
+    against ``origin/main``) counts only the fork's UNPUSHED stack.
+
+    None when there is no upstream ref to measure against.
+    """
+    ref = next(
+        (r for r in ("upstream/main",) if _git("rev-parse", "--verify", "--quiet", r).returncode == 0),
+        None,
+    )
+    if ref is None:
+        return None
+    base = _git("merge-base", "HEAD", ref).stdout.strip()
+    if not base:
+        return None
+    if _git("cat-file", "-e", f"{base}:{path}").returncode != 0:
+        raise AssertionError(
+            f"{path} does not exist in the merge base {base}: the measurement would be "
+            f"meaningless. Upstream renamed or removed the file, or the target path is "
+            f"wrong -- point the ratchet at the file's new name."
         )
     result = _git("diff", "--numstat", base, "--", path)
     assert result.returncode == 0, result.stderr
@@ -760,27 +824,58 @@ def test_desktop_source_probe_fork_delta_stays_within_budget() -> None:
 
 
 def test_venv_sync_fork_delta_stays_within_budget() -> None:
-    """The launch path's fork delta must stay a pure insertion of ONE call site.
+    """The launch path's fork delta must stay a small, pure insertion.
 
-    ``hermes_cli/venv_sync.py`` is upstream's, and it is the file every launch
-    reads. The fork's part is the Desktop-tail decision (fork-owned module,
-    one call): the decision itself must never come back here, because a
-    rewritten block in this file is a hunk upstream has to collide with -- and
-    a collision aborts ``hermes update`` with exit 1.
+    ``hermes_cli/venv_sync.py`` is upstream's, and it is the file every launch reads. The
+    fork's Desktop-tail policy lives in the fork-owned
+    ``hermes_cli/venv_sync_fork.py``; only the call site stays in the upstream file.
+
+    The delta is measured against upstream's merge base -- the footprint a union merge has
+    to reconcile -- so it does not shrink when the fork pushes. The DELETED budget is 0:
+    union keeps upstream's line and the fork's block side by side, so a removed upstream
+    line is a duplicate declaration waiting to happen.
     """
-    delta = _fork_delta(VENV_SYNC_TARGET)
+    delta = _upstream_delta(VENV_SYNC_TARGET)
     if delta is None:
-        pytest.skip("no upstream ref to measure the fork's delta against")
+        pytest.skip("no upstream ref to measure the fork's footprint against")
     added, deleted = delta
     assert deleted <= VENV_SYNC_MAX_DELETED, (
         f"{VENV_SYNC_TARGET}: the fork now DELETES {deleted} line(s) of upstream's file "
-        f"(budget {VENV_SYNC_MAX_DELETED}). Every deleted line is a line upstream has to "
-        f"restore in the same hunk to collide."
+        f"(budget {VENV_SYNC_MAX_DELETED}). A union merge would keep upstream's line and "
+        f"the fork's block side by side. Move the fork's change into the fork-owned "
+        f"hermes_cli/venv_sync_fork.py and leave the call site behind."
     )
     assert added <= VENV_SYNC_MAX_ADDED, (
         f"{VENV_SYNC_TARGET}: the fork now ADDS {added} line(s) to upstream's file (budget "
-        f"{VENV_SYNC_MAX_ADDED}). Keep the decision in hermes_cli/update_desktop_tail.py "
-        f"and leave the one call site behind."
+        f"{VENV_SYNC_MAX_ADDED}). Every added line is a hunk upstream has to edit in the "
+        f"same place to collide. Keep the policy in hermes_cli/venv_sync_fork.py and leave "
+        f"the thin call site behind."
+    )
+
+
+def test_desktop_wait_budgets_fork_delta_stays_within_budget() -> None:
+    """The renderer's backend-wait budget must not grow into a conflict magnet.
+
+    ``apps/shared/src/desktop-wait-budgets.ts`` is upstream's shared budget table, and the
+    fork raises the renderer's backend wait there. The file is deliberately NOT
+    union-listed -- the fork changes an upstream constant, so a loud conflict is the
+    outcome the fork wants -- but the delta still has to stay bounded: every added line is
+    a hunk upstream has to edit in the same place to collide.
+    """
+    delta = _upstream_delta(DESKTOP_WAIT_BUDGETS_TARGET)
+    if delta is None:
+        pytest.skip("no upstream ref to measure the fork's footprint against")
+    added, deleted = delta
+    assert deleted <= DESKTOP_WAIT_BUDGETS_MAX_DELETED, (
+        f"{DESKTOP_WAIT_BUDGETS_TARGET}: the fork now DELETES {deleted} line(s) of upstream's "
+        f"file (budget {DESKTOP_WAIT_BUDGETS_MAX_DELETED}). The file is not union-listed, so "
+        f"a deleted upstream line is a loud conflict -- keep it to the one constant the "
+        f"fork changes."
+    )
+    assert added <= DESKTOP_WAIT_BUDGETS_MAX_ADDED, (
+        f"{DESKTOP_WAIT_BUDGETS_TARGET}: the fork now ADDS {added} line(s) to upstream's file "
+        f"(budget {DESKTOP_WAIT_BUDGETS_MAX_ADDED}). Keep the fork's budget to the one "
+        f"constant it changes."
     )
 
 
@@ -1035,6 +1130,7 @@ def test_fork_modules_exist() -> None:
         "hermes_cli/update_receipt_fork.py",
         "hermes_cli/source_check_fork.py",
         "hermes_cli/update_desktop_tail.py",
+        "hermes_cli/venv_sync_fork.py",
         "hermes_cli/update_acl_fast.py",
         "hermes_cli/web_routers/actions_fork.py",
         "tests/hermes_cli/test_actions_fork_routes.py",

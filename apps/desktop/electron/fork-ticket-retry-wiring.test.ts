@@ -11,7 +11,7 @@ vi.mock('./local-gateway-python', () => ({
   ticketRuntimeFor: (...args: unknown[]) => ticketRuntimeFor(...args)
 }))
 
-import { FORK_TICKET_RETRY_ENV_MARKER, forkCreateRetryingTicketClient } from './fork-ticket-retry'
+import { FORK_TICKET_RETRY_ENV_MARKER, FORK_TICKET_RETRY_HELPER_POOL_SIZE, forkCreateRetryingTicketClient } from './fork-ticket-retry'
 import type { GatewayEndpoint, GatewayTicketPurpose } from './local-gateway'
 
 const ENDPOINT = { profile_id: 'C:\\hermes', instance_id: 'abc', runtime_protocol: 1 } as unknown as GatewayEndpoint
@@ -29,7 +29,10 @@ describe('forkCreateRetryingTicketClient', () => {
   it('mints through the configured resolver first', async () => {
     const client = forkCreateRetryingTicketClient({
       resolveBackend: async () => ({ command: 'python.exe', kind: 'python', env: {} }),
-      cwd: () => 'C:\\hermes'
+      cwd: () => 'C:\\hermes',
+      // The owner probe is a diagnostic of its own; stubbing it keeps this test to the
+      // ticket helpers it is about.
+      probeOwner: async () => ({ state: 'unknown' })
     })
 
     await expect(client(ENDPOINT, PURPOSE)).resolves.toBe('ticket-1')
@@ -45,7 +48,10 @@ describe('forkCreateRetryingTicketClient', () => {
 
     const client = forkCreateRetryingTicketClient({
       resolveBackend: async () => ({ command: 'python.exe', kind: 'python', env: {} }),
-      cwd: () => 'C:\\hermes'
+      cwd: () => 'C:\\hermes',
+      // The owner probe is a diagnostic of its own; stubbing it keeps this test to the
+      // ticket helpers it is about.
+      probeOwner: async () => ({ state: 'unknown' })
     })
 
     await expect(client(ENDPOINT, PURPOSE)).resolves.toBe('ticket-2')
@@ -62,10 +68,40 @@ describe('forkCreateRetryingTicketClient', () => {
   it('does not touch the retry helper when the first mint succeeds', async () => {
     const client = forkCreateRetryingTicketClient({
       resolveBackend: async () => ({ command: 'python.exe', kind: 'python', env: {} }),
-      cwd: () => 'C:\\hermes'
+      cwd: () => 'C:\\hermes',
+      // The owner probe is a diagnostic of its own; stubbing it keeps this test to the
+      // ticket helpers it is about.
+      probeOwner: async () => ({ state: 'unknown' })
     })
 
     await expect(client(ENDPOINT, PURPOSE)).resolves.toBe('ticket-1')
     expect(mintGatewayTicketWithPython).not.toHaveBeenCalled()
+  })
+
+  it('rotates the retry over a bounded pool of helpers', async () => {
+    // The bridge key includes the whole env, so every distinct marker is another long-lived
+    // python helper for as long as the app runs. A unique marker per attempt would strand one
+    // helper per failed mint cycle — the very cycle this fix exists for.
+    gatewayClient.mockRejectedValue(new Error('Gateway ticket request timed out'))
+    mintGatewayTicketWithPython.mockRejectedValue(new Error('Gateway ticket request timed out'))
+
+    const client = forkCreateRetryingTicketClient({
+      resolveBackend: async () => ({ command: 'python.exe', kind: 'python', env: {} }),
+      cwd: () => 'C:\\hermes',
+      probeOwner: async () => ({ state: 'unknown' }),
+      delayMs: 0
+    })
+
+    for (let cycle = 0; cycle < FORK_TICKET_RETRY_HELPER_POOL_SIZE + 2; cycle += 1) {
+      await client(ENDPOINT, PURPOSE).catch(() => undefined)
+    }
+
+    const markers = new Set(
+      mintGatewayTicketWithPython.mock.calls.map(
+        call => ((call[0] as { env?: NodeJS.ProcessEnv }).env)?.[FORK_TICKET_RETRY_ENV_MARKER]
+      )
+    )
+
+    expect(markers.size).toBe(FORK_TICKET_RETRY_HELPER_POOL_SIZE)
   })
 })
