@@ -833,6 +833,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         # parks a platform whose credential lock is held by ANOTHER live profile
         # gateway on a slow cadence instead of churning an adapter every attempt.
         if info.get("lock_conflict") and defer_lock_conflict(info, platform, now):
+            return
         if info.get("hot_start") is not None:  # a boot install's platform: never connected unchecked
             await self._hot_start_queued_platform(platform, info)  # ty: ignore[missing-attribute]
             return

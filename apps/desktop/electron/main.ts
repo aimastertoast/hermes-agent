@@ -11092,9 +11092,8 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false, m
       rememberLog(`[env] login-shell PATH resolution unavailable (${loginShellPath.reason}); keeping inherited PATH`)
     }
 
-    const backendArgs = ['gateway', 'ensure', '--json']
-    backendArgs.push(...BOOT_GATEWAY_ENSURE_ARGS)
     const { args: backendArgs, restartStale } = primaryGatewayLaunch(restartStaleLocalGateway, mode)
+    backendArgs.push(...BOOT_GATEWAY_ENSURE_ARGS)
 
     // Pin the desktop's chosen profile via the global --profile flag. This is
     // deterministic (it wins over the sticky ~/.hermes/active_profile file) and
