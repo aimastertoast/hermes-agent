@@ -6,6 +6,8 @@ import { isInFlightPrimaryBoot, primaryBootInFlight, trackPrimaryBoot } from './
 import { createForkGatewayTicketClient } from './fork-ticket-client'
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
 import { createHermesCloudRuntime, lateCloudTokenRoute, registerHermesCloudIpc } from './hermes-cloud-runtime'
+import { cloudSelectionChanges, cloudSelectionFailure, prepareCloudSelection } from './light-cloud-selection'
+import { lightToolsDir } from './light-tools'
 import type { GatewayEndpoint } from './local-gateway'
 import { configurePythonGatewayTicketClient, createLocalGatewayDials, createStaleGatewayRestarter, ensureLocalGateway, gatewayOwnerProfile, localGatewayDial, nativeGatewayHttpHeaders, primaryGatewayLaunch, registerRemoteGatewayTickets, restartLocalGatewayBehind, runGatewayEnsure, runGatewayOwnerRestart } from './local-gateway'
 import { closeGatewayTicketBridges, createGatewayTicketResolver } from './local-gateway-python'
@@ -114,6 +116,7 @@ import { isPidAliveWindows, waitForBackendRelease } from './backend-release-gate
 import { createInstalledRuntimeGate, resolvePublishedLauncherInstall } from './backend-resolution'
 import { desktopBackendSpawnEnv } from './backend-spawn-env'
 import {
+  cloudBootFailureMetadata,
   isHostKeyChangedBootFailure,
   isRetryableRemoteBootFailure,
   isSshAuthFailedBootFailure,
@@ -253,7 +256,6 @@ import { buildRemoteBlock } from './connection-remote-block'
 import { liveWindowState, overlayWindowState } from './connection-window-state'
 import { describeCrashReason, installCrashForensics } from './crash-forensics'
 import { createCrashRecoveryTracker, fileRunStateStore } from './crash-recovery-notice'
-import { resolveDesktopUserData } from './data-paths'
 import { parseDataUrl } from './data-url'
 import { extractDeepLink, handleLaunchDeepLink, registerDeepLinkProtocol as registerDeepLinkProtocolWith } from './deep-link-protocol'
 import { createPreflightGatewayRunner, DEFAULT_PLUGINS_BOOT_MESSAGE, DEFAULT_PLUGINS_BOOT_PHASE, DEFAULT_PLUGINS_POOL_PREFLIGHT_TIMEOUT_SECONDS } from './default-plugins-preflight'
@@ -270,7 +272,17 @@ import {
   resolveDesktopConnectionRequest,
   resolveDesktopWindowLaunch
 } from './desktop-profile'
-import { registryPrimaryBootRoute, resolveDesktopRemoteRoute, v1SshTerminalPoolKey } from './desktop-remote-route'
+import {
+  assertConnectionAllowed,
+  availableConnections,
+  backendDialKey,
+  IncompleteRemoteOverrideError,
+  keepLightPrimary,
+  registryPrimaryBootRoute,
+  requestedConnectionMode,
+  resolveDesktopRemoteRoute,
+  v1SshTerminalPoolKey
+} from './desktop-remote-route'
 import { type DesktopSharedMetrics, registerDesktopSharedMetrics } from './desktop-shared-metrics'
 import { type DesktopSshBudgets, readDesktopSshBudgets } from './desktop-ssh-budgets'
 import {
@@ -309,10 +321,10 @@ import {
   performFindAfterIndexingStarted,
   stopFind
 } from './find-in-page'
-import { createFirstRunSetupGate, type LocalSetupKind } from './first-run-setup-gate'
+import { createFirstRunSetupGate, type LocalSetupKind, reachesEveryWindow } from './first-run-setup-gate'
 import { registerFsIpc } from './fs-ipc'
 import { directoryExists, fileExists, isGitCheckout } from './fs-probes'
-import { createDesktopGatewayConnectionsStore } from './gateway-connections-store'
+import { type ConnectionsChange, createDesktopGatewayConnectionsStore, type RegistrySnapshots } from './gateway-connections-store'
 import { downloadViaTokenToFile as downloadViaNativeGatewayToFile } from './gateway-download-transport'
 import type {
   GatewayFileSaveContext,
@@ -368,7 +380,7 @@ import { snapHudBounds } from './hud-snap'
 import { createHudSnapShortcut } from './hud-snap-shortcut'
 import { buildHudWindowUrl } from './hud-url'
 import { linuxOzoneBackend, resolveHudWindowing } from './hud-windowing'
-import { INSTALL_STAMP, installShape } from './install-stamp'
+import { assertLocalBackendAllowed, INSTALL_STAMP, installShape, isLightVariant } from './install-stamp'
 import type { InstallStamp } from './install-stamp'
 import { createKeepAwakeController } from './keep-awake-controller'
 import { launchBuildIdentity } from './launch-build-identity'
@@ -797,14 +809,7 @@ import { isPackagedInstallPath as isPackagedInstallPathUnderRoots } from './work
 import { readWslWindowsClipboardImage } from './wsl-clipboard-image'
 import { resolvePickerDefaultPath, setActiveGatewayProfile, setWslBridgeProfileState } from './wsl-path-bridge'
 
-const IDENTITY_APP_NAME: string | null = applyDesktopIdentity(app)
-const USER_DATA_OVERRIDE: string | undefined = process.env.HERMES_DESKTOP_USER_DATA_DIR
-
-if (USER_DATA_OVERRIDE || process.env.HERMES_DATA_DIR_SUFFIX) {
-  const resolvedUserData: string = resolveDesktopUserData(app.getPath('userData'))
-  fs.mkdirSync(resolvedUserData, { recursive: true })
-  app.setPath('userData', resolvedUserData)
-}
+const IDENTITY_APP_NAME: string | null = applyDesktopIdentity(app, PRODUCT_IDENTITY, process.env)
 
 const { isPrimaryInstance, secondaryBundleHandoff } = acquirePrimaryOrSecondaryLock({
   app,
@@ -1878,7 +1883,7 @@ function registerMediaProtocol(): void {
     // reconnect dial for the same (connectionId, profile) scope; coalescing
     // here avoids bootstrapping a second SSH tunnel / remote dashboard.
     resolveRemoteConnection: ({ connectionId, profile }) =>
-      backendDialClaims.run(backendScopeKey(connectionId, profile), () =>
+      backendDialClaims.run(backendDialKey(connectionId, profile), () =>
         connectionId ? ensureRegistryBackend(connectionId, profile) : ensureBackend(profile)
       )
   })
@@ -2508,17 +2513,8 @@ function broadcastBootstrapEvent(ev) {
     resetBootstrapSnapshot()
   }
 
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    return
-  }
-
-  const { webContents } = mainWindow
-
-  if (!webContents || webContents.isDestroyed()) {
-    return
-  }
-
-  webContents.send('hermes:bootstrap:event', ev)
+  const windows = reachesEveryWindow(ev.type) ? BrowserWindow.getAllWindows() : mainWindow ? [mainWindow] : []
+  sendToEveryWindow(windows, 'hermes:bootstrap:event', ev)
 }
 
 function getBootstrapState() {
@@ -2565,6 +2561,8 @@ function hideFirstRunSetupChoice() {
   if (bootstrapState.setupChoice) {
     broadcastBootstrapEvent({ type: 'setup-choice', active: false })
   }
+
+  broadcastBootstrapEvent({ type: 'dismissed' })
 }
 
 function getFirstRunSetupGate() {
@@ -2572,6 +2570,8 @@ function getFirstRunSetupGate() {
     firstRunSetupGate = createFirstRunSetupGate({
       hideChoice: hideFirstRunSetupChoice,
       log: rememberLog,
+      // Resume the renderer deadline before resolving OAuth, SSH or the local installer.
+      onChosen: () => updateBootProgress({ phase: 'backend.resolve', message: 'Resolving Hermes backend' }),
       onStuck: (_backend, stuckAfterMs) => {
         updateBootProgress(
           {
@@ -2589,26 +2589,6 @@ function getFirstRunSetupGate() {
   }
 
   return firstRunSetupGate
-}
-
-function continueFirstRunLocalBootstrap() {
-  getFirstRunSetupGate().continueLocal()
-}
-
-function abandonFirstRunSetupChoiceForRemoteApply() {
-  const gate = getFirstRunSetupGate()
-
-  if (!gate.hasWaiter()) {
-    return false
-  }
-
-  const resumedGatedConnection = gate.abandonForRemoteApply()
-
-  if (resumedGatedConnection) {
-    broadcastBootstrapEvent({ type: 'dismissed' })
-  }
-
-  return resumedGatedConnection
 }
 
 // The latched reauth failure whose hold has already been logged, so a burst of
@@ -3132,7 +3112,7 @@ function findPathCandidates(command) {
 }
 
 function resolveGitBinary(): string | null {
-  if (_gitBinaryCache) {
+  if (_gitBinaryCache && fileExists(_gitBinaryCache)) {
     return _gitBinaryCache
   }
 
@@ -3153,7 +3133,7 @@ function resolveGitBinary(): string | null {
   // version, so it can only be found by enumerating the dir). UGit's git.exe
   // is usually on PATH, but an Explorer-launched Electron inherits the
   // login-time environment block and can miss it (#61494).
-  const candidates = windowsGitCandidates(windowsGitEnv(process.env, WINDOWS_PAYLOAD?.toolsDir), {
+  const candidates = windowsGitCandidates(windowsGitEnv(process.env, WINDOWS_PAYLOAD?.toolsDir ?? lightToolsDir()), {
     existsSync: fileExists,
     readdirSync: dir => fs.readdirSync(dir)
   })
@@ -3541,11 +3521,6 @@ function resolveDesktopFeedBaseUrl(): string {
 /** The updater channel from the baked install stamp ('canary' vs 'stable'). */
 function resolveUpdaterChannelFromStamp(): string {
   return packagedReleaseChannel(INSTALL_STAMP) ?? 'stable'
-}
-
-/** True when this artifact is the light (remote-only) variant. */
-function isLightVariant(): boolean {
-  return INSTALL_STAMP?.payload === 'light'
 }
 
 /** Invalidate connections and wait for every owned backend before the swap. */
@@ -4070,7 +4045,7 @@ const backendOwnership = createBackendOwnership({
 })
 
 function reapOrphanedBackendsOnce() {
-  if (!backendOrphanReapPromise) {
+  if (!isLightVariant() && !backendOrphanReapPromise) {
     backendOrphanReapPromise = backendOwnership
       .reapOrphans()
       .then(pids => {
@@ -4701,6 +4676,7 @@ const installedRuntimeGate = createInstalledRuntimeGate(process.env, rememberLog
 const BOOT_RUNG_PROBE = { hermesHome: HERMES_HOME, onProbeTimeout: 'accept', log: rememberLog } as const
 
 async function resolveHermesBackend(backendArgs: string[], progress?: typeof advanceBootProgress): Promise<ResolvedHermesBackend> {
+  assertLocalBackendAllowed()
   const payload = await runnableBundledPayload(rememberLog, progress)
 
   if (payload) {
@@ -5725,11 +5701,11 @@ async function buildReadinessHealthProbe(baseUrl, authMode, token) {
 // still live. Run one silent per-agent sign-in (a token exchange whose
 // audience comes only from a portal-confirmed binding — hermesCloud.agentAuth.signIn)
 // and retry once; anything that is not that exact case surfaces unchanged.
-async function waitForRemoteHermes(remote) {
+async function waitForRemoteHermes(remote, signal?: AbortSignal) {
   try {
-    await waitForHermes(remote.baseUrl, remote.token, undefined, remote.authMode, remote.headers)
+    await waitForHermes(remote.baseUrl, remote.token, signal, remote.authMode, remote.headers)
   } catch (error) {
-    if (!shouldAttemptCloudBootCascade(remote, error)) {
+    if (signal?.aborted || !shouldAttemptCloudBootCascade(remote, error)) {
       throw error
     }
 
@@ -5747,7 +5723,7 @@ async function waitForRemoteHermes(remote) {
       throw error
     }
 
-    await waitForHermes(remote.baseUrl, remote.token, undefined, remote.authMode, remote.headers)
+    await waitForHermes(remote.baseUrl, remote.token, signal, remote.authMode, remote.headers)
   }
 }
 
@@ -7310,9 +7286,9 @@ const hermesCloud = createHermesCloudRuntime({
   fetchJson: (url, token, options) => fetchJson(url, token, options),
   openExternal: url => shell.openExternal(url),
   localGateway: () =>
-    shouldDeferLocalEnumeration(localRouteForRoster(), backendPool.keys(), LOCAL_CONNECTION_ID) ? null : localGatewayCall,
-  localGatewayDescriptor: () => localGatewayDescriptor(true).catch(() => null),
-  startLocalGateway: () => localGatewayCall,
+    isLightVariant() || shouldDeferLocalEnumeration(localRouteForRoster(), backendPool.keys(), LOCAL_CONNECTION_ID) ? null : localGatewayCall,
+  localGatewayDescriptor: isLightVariant() ? undefined : () => localGatewayDescriptor(true).catch(() => null),
+  startLocalGateway: isLightVariant() ? undefined : () => localGatewayCall,
   // A deferred roster row's listing confirmed its machine awake: its own channel, so no window
   // tears down or re-dials a connection (see the roster listener in use-fleet-roster.ts).
   onDeferredRosterReady: () => sendToEveryWindow(BrowserWindow.getAllWindows(), 'hermes:agents:roster-changed', null),
@@ -7845,15 +7821,20 @@ function readDesktopConnectionsRegistry(): any {
   return gatewayConnectionsStore.read()
 }
 
-// connection.json's app-global route outranks the list's primary at boot, so a
-// gateway removed from the list (by the Webapp, or by a build that left the route
-// behind) must leave connection.json too, or Desktop keeps dialing it.
+// A launch/list view only. Mutations always use the complete shared registry.
+function readAvailableConnections(): any {
+  return availableConnections(readDesktopConnectionsRegistry())
+}
+
+// connection.json's app-global route (and, on Light, the saved default profile
+// route) outranks the list's primary at boot, so drop it when removed.
 function forgetDesktopGlobalRouteIfRemoved() {
   try {
     // Strict: an unreadable store must not read as "every gateway was removed".
     forgetRemovedGlobalRoute(gatewayConnectionsStore.readStrict(), {
       readConfig: readDesktopConnectionConfig,
       writeConfig: writeDesktopConnectionConfig,
+      profiles: desktopProfilePreferences,
       log: rememberLog
     })
   } catch (error) {
@@ -7862,9 +7843,10 @@ function forgetDesktopGlobalRouteIfRemoved() {
 }
 
 function writeDesktopConnectionsRegistry(...args: Parameters<typeof gatewayConnectionsStore.write>) {
-  gatewayConnectionsStore.write(...args)
+  const snapshots = gatewayConnectionsStore.write(...args)
   // A remove or re-point drops that entry's sign-in on disk; the URL-keyed cache follows.
   _nativeTokenCache.forgetMemory()
+  return snapshots
 }
 
 /**
@@ -7892,7 +7874,8 @@ function sanitizeRegistryConnection(entry) {
   }
 }
 
-function sanitizeConnectionsRegistry(registry = readDesktopConnectionsRegistry()) {
+function sanitizeConnectionsRegistry(stored = readDesktopConnectionsRegistry()) {
+  const registry = availableConnections(stored)
   // Same keyring signal the v1 sanitize exposes: lets the Connections panel
   // offer the plain-text opt-in on keyring-less Linux instead of failing.
   // Policy-aware: never touches safeStorage while encryption is opted out.
@@ -7965,33 +7948,25 @@ async function saveRegistryConnection(input: any = {}) {
     throw new Error('Remote gateway session token is required.')
   }
 
-  if (existing && connectionDialFieldsChanged(existing, entry)) {
+  const updated = existing && connectionDialFieldsChanged(existing, entry)
+  if (updated) {
     managedConnectionUpdateGate.assertCanMutate(entry.id)
   }
 
   writeDesktopConnectionsRegistry(upsertConnection(registry, entry))
-
-  // A dial-material edit (endpoint/auth/ssh routing — NOT a label rename)
-  // leaves pooled backends under `conn:<id>::*` and renderer sockets pointing
-  // at the OLD target while the UI shows the new one. Recycle them: stop this
-  // connection's pooled backends/tunnels and tell renderers to dispose+redial
-  // their secondaries for this connection id.
-  if (existing && connectionDialFieldsChanged(existing, entry)) {
-    // The id now names a different machine: its cached roster/identity (and agents' grants) describe the old
-    // one, even if the teardown throws; a cached ssh inventory is never retried (`shouldRetrySshInventory`).
-    await stopRegistryConnectionBackends(entry.id).finally(() => evictConnectionCaches(entry.id))
-    broadcastConnectionsChanged({ connectionId: entry.id, reason: 'updated' })
-  } else {
-    // Every OTHER successful save (a brand-new connection, a label rename)
-    // must still republish the registry snapshot, or windows that didn't
-    // perform the save — and the switcher menu fed by $connectionsRegistry —
-    // keep painting the stale list until reload (#95393). 'saved' is a pure
-    // registry-refresh signal: no sockets moved, so listeners must not
-    // dispose or redial anything for it.
-    broadcastConnectionsChanged({ connectionId: entry.id, reason: 'saved' })
-  }
+  await publishRegistrySave({ connectionId: entry.id, reason: updated ? 'updated' : 'saved' })
 
   return sanitizeRegistryConnection(entry)
+}
+
+async function publishRegistrySave(change: ConnectionsChange) {
+  if (change.reason === 'updated') {
+    // The old target's pooled backends, roster and grants cannot follow the id, even if teardown fails.
+    await stopRegistryConnectionBackends(change.connectionId).finally(() => evictConnectionCaches(change.connectionId))
+  }
+
+  // 'saved' refreshes the switcher in every window without redialing secondaries (#95393).
+  broadcastConnectionsChanged(change)
 }
 
 // Last-used profile and explicit app-wide default share the existing desktop
@@ -8008,6 +7983,7 @@ const desktopProfilePreferences = createDesktopProfilePreferences(DESKTOP_PROFIL
 })
 
 function validateDesktopProfileRoute(route: DesktopProfileRoute) {
+  assertConnectionAllowed(route.connectionId)
   if (
     route.connectionId &&
     !readDesktopConnectionsRegistry().connections.some((source: { id: string }) => source.id === route.connectionId)
@@ -8148,10 +8124,7 @@ async function sanitizeDesktopConnectionConfig(config = readDesktopConnectionCon
 function coerceDesktopConnectionConfig(input: any = {}, existing = readDesktopConnectionConfig(), options: any = {}) {
   const persistToken = options.persistToken !== false
   const key = connectionScopeKey(input.profile)
-  // 'cloud' and 'remote' both persist a remote-shaped block; 'cloud' is
-  // remembered as its own provenance (Q6) and resolves to remote downstream.
-  // Anything else collapses to local.
-  const mode = input.mode === 'ssh' ? 'ssh' : modeIsRemoteLike(input.mode) ? input.mode : 'local'
+  const mode = requestedConnectionMode(input.mode)
   const remoteLike = modeIsRemoteLike(mode)
 
   // The block being edited: a per-profile entry or the global remote block.
@@ -8165,7 +8138,8 @@ function coerceDesktopConnectionConfig(input: any = {}, existing = readDesktopCo
   const existingMode = key ? existing.profiles?.[key]?.mode : existing.mode
   const leavingCloud = existingMode === 'cloud' && mode !== 'cloud'
   const leavingSsh = rawExistingBlock.mode === 'ssh' && mode !== 'ssh' && mode !== 'local'
-  const existingBlock = leavingCloud || leavingSsh ? {} : rawExistingBlock
+  // A new Portal selection never inherits the previous gateway's headers or token.
+  const existingBlock = leavingCloud || leavingSsh || (isLightVariant() && input.cloudSelection) ? {} : rawExistingBlock
   const remoteUrl = String(input.remoteUrl ?? existingBlock.url ?? '').trim()
   // authMode: explicit input wins; otherwise inherit the saved value, default 'token'.
   const authMode = resolveAuthMode(input.remoteAuthMode, existingBlock.authMode)
@@ -8336,7 +8310,7 @@ async function buildRemoteConnection(
   }
 
   if (!token) {
-    throw new Error(shellMessages.remoteTokenMissing())
+    throw new Error(isLightVariant() ? 'A session token is required to connect to this remote Hermes gateway.' : shellMessages.remoteTokenMissing())
   }
 
   const wsUrl = buildGatewayWsUrl(baseUrl, token)
@@ -8519,7 +8493,7 @@ async function ensureTerminalBackend(webContentsId: number) {
   // reconnect dial for the same (connectionId, profile) scope; coalescing
   // here avoids bootstrapping a second SSH tunnel / remote dashboard.
   if (windowRoute?.registryScoped && windowRoute.connectionId) {
-    return backendDialClaims.run(backendScopeKey(windowRoute.connectionId, windowRoute.profile), () =>
+    return backendDialClaims.run(backendDialKey(windowRoute.connectionId, windowRoute.profile), () =>
       ensureRegistryBackend(windowRoute.connectionId, windowRoute.profile)
     )
   }
@@ -9091,7 +9065,7 @@ async function resolveRemoteBackend(
   }
 
   const config = readDesktopConnectionConfig()
-  const registry = readDesktopConnectionsRegistry()
+  const registry = readAvailableConnections()
 
   const route = options.forceRegistryPrimary
     ? registryPrimaryBootRoute(registry)
@@ -9193,7 +9167,7 @@ function globalRemoteActive() {
 // registry fallback rung in resolveDesktopRemoteRoute.
 function registryPrimaryIsRemote() {
   try {
-    const registry = readDesktopConnectionsRegistry()
+    const registry = readAvailableConnections()
     const entry = registry.connections.find(c => c.id === registry.primary)
 
     return Boolean(entry && (entry.kind === 'remote' || entry.kind === 'cloud' || entry.kind === 'ssh'))
@@ -9471,7 +9445,7 @@ function sendConnectionApplied() {
 // scoped to that connection. Without this, a removed remote/cloud source keeps
 // its renderer WebSocket open and streaming as a ghost, and an edited one
 // keeps talking to the OLD endpoint indefinitely.
-function broadcastConnectionsChanged(payload: { connectionId: string; reason: 'removed' | 'saved' | 'updated' }) {
+function broadcastConnectionsChanged(payload: ConnectionsChange) {
   sendToEveryWindow(BrowserWindow.getAllWindows(), 'hermes:connections:changed', payload)
 }
 
@@ -9687,8 +9661,9 @@ async function ensureRegistryBackend(
   opts: { authHost?: boolean; passive?: boolean } = {}
 ) {
   const passive = Boolean(opts.passive)
-  const registry = readDesktopConnectionsRegistry()
+  const registry = readAvailableConnections()
   const id = registryDialConnectionId(connectionId, registry.primary)
+  assertConnectionAllowed(id)
   const source = registry.connections.find(c => c.id === id)
 
   if (!source) {
@@ -10917,7 +10892,7 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false, m
         signal: localBackendLifecycle.signal,
         assertCurrentAttempt: () => backendConnectionState.assertCurrentAttempt(connectionAttempt),
         advanceBootProgress,
-        waitForRemote: waitForRemoteHermes,
+        waitForRemote: descriptor => waitForRemoteHermes(descriptor, isLightVariant() ? connectionAttempt.signal : undefined),
         readProfiles: descriptor => fetchJsonForBackend(descriptor, '/api/profiles', { timeoutMs: 8_000 }),
         readStatus: descriptor => fetchJsonForBackend(descriptor, '/api/status', { timeoutMs: 8_000 }),
         connectionProfile: desktopProfilePreferences.connectionProfile,
@@ -11064,25 +11039,19 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false, m
     const sshAuthFailed = isSshAuthFailedBootFailure(error)
     const sshClientFailed = isSshClientFailedBootFailure(error)
 
-    // Carry structured Cloud-down metadata through the boot-progress / IPC
-    // boundary when present, so the renderer overlay can key on it rather than
-    // re-classifying the message string. main owns classification; the renderer
-    // only consumes the structured result (#85335).
-    const isCloudBackendDown = typeof error === 'object' && (error as any)?.isCloudBackendDown === true
+    // An incomplete environment override cannot self-heal by retrying a dial.
+    const incompleteOverride = isLightVariant() && error instanceof IncompleteRemoteOverrideError
 
-    const statusCode = Number(
-      error && typeof error === 'object' && Number.isInteger((error as any).statusCode)
-        ? (error as any).statusCode
-        : NaN
-    )
-
-    // Only latch LOCAL boot failures. A remote failure (lapsed session / mint
+    // Otherwise latch LOCAL boot failures. A remote failure (lapsed session / mint
     // timeout / host briefly unreachable across sleep) is transient and has no
     // child 'exit' handler to clear the cache — latching it would wedge the app
     // on "session expired" until a full restart, defeating reconnect, the
     // "Sign out & sign in" reload, and the wake-recovery revalidate path.
     // A supervisor-owned respawn never latches (see the predicate).
-    if (shouldLatchBackendStartFailure({ attemptedRemote, canonicalReattach: getFirstRunSetupGate().wasLocalGatewayReady() })) {
+    if (
+      incompleteOverride ||
+      shouldLatchBackendStartFailure({ attemptedRemote, canonicalReattach: getFirstRunSetupGate().wasLocalGatewayReady() })
+    ) {
       backendStartFailure = error instanceof Error ? error : new Error(message)
     }
 
@@ -11122,7 +11091,7 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false, m
       {
         error: message,
         errorKind: sshGatewayAttachErrorKind(error),
-        isCloudBackendDown: isCloudBackendDown || undefined,
+        ...cloudBootFailureMetadata(error),
         message: `Desktop boot failed: ${message}`,
         phase: 'backend.error',
         // Renderer contract for the self-heal loop (#82679): a transient
@@ -11131,15 +11100,14 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false, m
         // bounded backoff. Local failures, confirmed reauth rejections,
         // host-key changes, and rejected SSH credentials are not: those end in
         // the recovery overlay / sign-in affordance.
-        retryable: isRetryableRemoteBootFailure({
+        retryable: !incompleteOverride && isRetryableRemoteBootFailure({
           attemptedRemote,
           isReauth: needsNewSignIn(error, isReauthRequiredError),
           isHostKeyChanged: hostKeyChanged,
           isSshAuthFailed: sshAuthFailed,
           isSshClientFailed: sshClientFailed
         }),
-        running: false,
-        statusCode: Number.isInteger(statusCode) ? statusCode : undefined
+        running: false
       },
       { allowDecrease: true }
     )
@@ -11306,9 +11274,9 @@ registerLocalGatewayService({ log: rememberLog, resolveBackend: resolveHermesBac
   parentEnv: () => profileBackendParentEnv({ hermesHome: HERMES_HOME, profile: 'default' }), routeFor: id => windowConnectionRoutes.get(id),
   remoteRouteFor })
 
-function remoteRouteFor(profile) {
+function remoteRouteFor(profile, registry = readDesktopConnectionsRegistry()) {
   return resolveDesktopRemoteRoute({ config: readDesktopConnectionConfig(), profile: profile ?? primaryProfileKey(),
-    env: { token: process.env.HERMES_DESKTOP_REMOTE_TOKEN, url: process.env.HERMES_DESKTOP_REMOTE_URL }, registry: readDesktopConnectionsRegistry() })
+    env: { token: process.env.HERMES_DESKTOP_REMOTE_TOKEN, url: process.env.HERMES_DESKTOP_REMOTE_URL }, registry })
 }
 
 function focusWindow(win) {
@@ -13069,7 +13037,7 @@ async function connectDesktopProfileRoute(route: DesktopProfileRoute, sender?: E
   // both land here. The claim key mirrors ensureBackend()'s own profile
   // normalization so every spelling of the primary coalesces onto one dial.
   const inheritsPrimary = !route.connectionId && inherits
-  const scopeKey = primaryDialClaimKey(backendScopeKey(route.connectionId, route.profile), inheritsPrimary)
+  const scopeKey = primaryDialClaimKey(backendDialKey(route.connectionId, route.profile), inheritsPrimary)
 
   const connection = await backendDialClaims.run(scopeKey, () =>
     route.connectionId
@@ -13142,6 +13110,12 @@ function recordWindowConnectionRoute(sender: Electron.WebContents, route: unknow
   }
 }
 
+// The saved gateway that hermes:connection dials for this window, before it answers. Null: none, or not a saved one.
+ipcMain.handle('hermes:connection:target', (event, requested) => {
+  const { connectionId, profile } = resolveDesktopConnectionRequest(requested, windowConnectionRoutes.get(event.sender.id), primaryProfileKey())
+
+  return connectionId ?? remoteRouteFor(profile, readAvailableConnections())?.connectionId ?? null
+})
 ipcMain.on('hermes:connection:active-route', (event, route) => recordWindowConnectionRoute(event.sender, route))
 // Reconnect-after-wake / auth-recovery revalidation for cached REMOTE descriptors.
 ipcMain.handle('hermes:connection:revalidate', async (_event, opts?: RemoteRevalidateOptions) => {
@@ -13410,7 +13384,8 @@ ipcMain.handle('hermes:backend:recycle', async (_event, profile) => {
 
   return { ok: true }
 })
-ipcMain.handle('hermes:bootstrap:reset', async () => {
+ipcMain.handle('hermes:bootstrap:reset', resetBootstrapForRetry)
+async function resetBootstrapForRetry() {
   // Renderer's "Reload and retry" path. Clear the latched failure and
   // reset connection state so the next startHermes() call restarts the
   // full backend flow (including a fresh runBootstrap pass).
@@ -13423,8 +13398,12 @@ ipcMain.handle('hermes:bootstrap:reset', async () => {
   resetBootstrapSnapshot()
 
   return { ok: true }
-})
+}
 ipcMain.handle('hermes:bootstrap:repair', async (): Promise<{ ok: boolean; bundled?: boolean; error?: string }> => {
+  if (isLightVariant()) {
+    return { ok: false, error: 'remote-only' }
+  }
+
   // A bundled install's payload is immutable and sealed at build time —
   // "repair" would re-run the installer against a separate
   // %LOCALAPPDATA%\hermes tree the app doesn't own. The only repair for a
@@ -13499,8 +13478,8 @@ registerUpdateHoldIpc(ipcMain, {
 })
 
 ipcMain.handle('hermes:bootstrap:continue-local', async () => {
+  getFirstRunSetupGate().continueLocal()
   rememberLog('[bootstrap] local install selected by renderer; continuing first-launch bootstrap')
-  continueFirstRunLocalBootstrap()
 
   return { ok: true }
 })
@@ -13543,7 +13522,7 @@ ipcMain.handle('hermes:plugin-profile-routes', async (_event, rawProfileNames, c
         .slice(0, 256)
     : []
 
-  const currentRegistry = readDesktopConnectionsRegistry()
+  const currentRegistry = readAvailableConnections()
 
   const registry = {
     ...currentRegistry,
@@ -13679,14 +13658,16 @@ ipcMain.handle('hermes:connections:remove', async (_event, id) => {
 
   // A fresh read after that await, written without yielding: a save or removal
   // another window made meanwhile must not be overwritten by an older snapshot.
-  const registry = await removeSavedConnection(key, readDesktopConnectionsRegistry(), readDesktopConnectionConfig(), {
+  const before = readDesktopConnectionsRegistry()
+  const registry = await removeSavedConnection(key, before, readDesktopConnectionConfig(), {
     writeConfig: writeDesktopConnectionConfig,
     writeRegistry: writeDesktopConnectionsRegistry
   })
-
   // Tear down owned backends/tunnels and evict per-id metadata (even if the teardown throws): label slugs
   // are recycled, so cached profiles must not follow a re-added connection.
   await stopRegistryConnectionBackends(key).finally(() => evictConnectionCaches(key))
+  // Light's windows restart on another gateway, or in setup, once told: forget the old descriptor first.
+  if (keepLightPrimary(before, registry)) { await resetBootstrapForRetry() }
   // Secondary windows must close remote/cloud sockets with no process to stop.
   broadcastConnectionsChanged({ connectionId: key, reason: 'removed' })
   desktopProfilePreferences.connectionRemoved(key)
@@ -13694,6 +13675,7 @@ ipcMain.handle('hermes:connections:remove', async (_event, id) => {
   return { ok: true, registry: sanitizeConnectionsRegistry(registry) }
 })
 ipcMain.handle('hermes:connections:set-primary', async (_event, id) => {
+  assertConnectionAllowed(id)
   assertCanMutateManagedPrimaryRouting()
   const registry = setPrimaryConnection(readDesktopConnectionsRegistry(), String(id || ''))
   writeDesktopConnectionsRegistry(registry)
@@ -13708,6 +13690,7 @@ ipcMain.handle('hermes:connections:set-launch-mode', async (_event, mode) => {
   return { ok: true, registry: sanitizeConnectionsRegistry(registry) }
 })
 ipcMain.handle('hermes:connections:set-last-used', async (_event, id) => {
+  assertConnectionAllowed(id)
   const registry = setLastUsedConnection(readDesktopConnectionsRegistry(), String(id || ''))
   writeDesktopConnectionsRegistry(registry)
 
@@ -13755,6 +13738,7 @@ ipcMain.handle('hermes:connections:test', async (_event, id) => {
   let testHeaders = {}
 
   if (entry.kind === 'local') {
+    assertLocalBackendAllowed()
     const local = await startHermes()
     baseUrl = local.baseUrl
     token = local.token
@@ -13899,7 +13883,7 @@ const rosterSourceDeferred = async connection =>
     cloud: () => hermesCloud.machines.shouldDeferRoster(connection)
   })[rosterSourceKind(connection)]?.() ?? false
 
-async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRegistry()) {
+async function enumerateRegistryAgentSources(registry = readAvailableConnections()) {
   // One dead source must not wedge the whole roster: ensureRegistryBackend on
   // an unreachable remote can block up to the 45s readiness timeout, and the
   // Bot Mode poll runs every 5s — each poll queued behind the dead dial, so
@@ -13959,7 +13943,7 @@ async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRe
             // bootstrapping a second SSH tunnel / remote dashboard.
             const descriptor: any = await withRosterEnumerationDeadline(
               Promise.resolve(
-                backendDialClaims.run(backendScopeKey(connection.id, null), () =>
+                backendDialClaims.run(backendDialKey(connection.id, null), () =>
                   launchedProfiles.rosterBackend(connection.kind, () => ensureRegistryBackend(connection.id, null))
                 )
               ),
@@ -14037,7 +14021,7 @@ async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRe
 }
 
 ipcMain.handle('hermes:agents:roster', async () => {
-  const registry = readDesktopConnectionsRegistry()
+  const registry = readAvailableConnections()
   const enumerations = await enumerateRegistryAgentSources(registry)
 
   return {
@@ -14143,7 +14127,7 @@ ipcMain.handle('hermes:connections:update-managed', async (_event, rawId) => req
 // drain/update/restore lifecycle; URL remotes POST their backend updater.
 ipcMain.handle('hermes:connections:update-all', async (_event, payload) => {
   const results = await updateAllConnections(
-    readDesktopConnectionsRegistry().connections,
+    readAvailableConnections().connections,
     payload,
     async (connection: RegistryConnection) => {
       const base = { connectionId: connection.id, label: connection.label, kind: connection.kind }
@@ -14168,7 +14152,7 @@ ipcMain.handle('hermes:connections:update-all', async (_event, payload) => {
 
         // Claim-guarded (#90812): coalesce with a concurrent renderer dial
         // for the same connection instead of bootstrapping a second backend.
-        const descriptor: any = await backendDialClaims.run(backendScopeKey(connection.id, null), () =>
+        const descriptor: any = await backendDialClaims.run(backendDialKey(connection.id, null), () =>
           ensureRegistryBackend(connection.id, null)
         )
 
@@ -14403,8 +14387,15 @@ registerProfileBackendIpc(ipcMain, {
   teardownSsh: scope => teardownSshConnection(scope || null),
   writeConfig: writeDesktopConnectionConfig
 })
-ipcMain.handle('hermes:connection-config:apply', async (_event, payload) => {
+ipcMain.handle('hermes:connection-config:apply', (event, payload) => applyDesktopConnectionConfig(payload, event.sender).catch(cloudSelectionFailure))
+async function applyDesktopConnectionConfig(payload: any, sender: Electron.WebContents) {
   assertCanMutateManagedPrimaryRouting()
+  const selection = isLightVariant() && payload?.cloudSelection
+    ? await prepareCloudSelection(payload, hermesCloud.agentAuth.sessionBindings(), testDesktopConnectionConfig)
+    : null
+  if (selection) {
+    assertCanMutateManagedPrimaryRouting()
+  }
   const previousConfig = readDesktopConnectionConfig()
   const previousRegistry = readDesktopConnectionsRegistry()
   const config = coerceDesktopConnectionConfig(payload, previousConfig)
@@ -14413,19 +14404,11 @@ ipcMain.handle('hermes:connection-config:apply', async (_event, payload) => {
   const scope = key || ''
 
   // registerGlobalRoute: an applied SSH route joins the list (reconcileApplied… leaves SSH alone).
-  const nextRegistry = key
-    ? previousRegistry
-    : registerGlobalRoute(reconcileAppliedGlobalConnection(previousRegistry, config), config, { select: true })
+  const nextRegistry = selection
+    ? selection(previousRegistry)
+    : key ? previousRegistry : registerGlobalRoute(reconcileAppliedGlobalConnection(previousRegistry, config), config, { select: true })
 
-  // Primary apply: the applied window's recorded route still names the source
-  // it just LEFT, and a profile-less re-dial is answered from that record
-  // (resolveDesktopConnectionRequest), so the renderer kept dialing the gateway
-  // the user switched away from and every later reconnect re-asked the same
-  // stale question (#92352). Re-point the record at the newly applied primary
-  // in the same step as the notify: both run only after the config/registry
-  // write has committed, so a rolled-back apply can never leave a record
-  // naming a source that did not land. A profile-scoped apply (v1 per-profile
-  // override) leaves the registry primary untouched, so it keeps the bare notify.
+  // Profile-less reconnects read this route (#92352). Repoint only on successful global apply.
   const applyPrimaryRoute = () => {
     const win = mainWindow
 
@@ -14442,6 +14425,7 @@ ipcMain.handle('hermes:connection-config:apply', async (_event, payload) => {
   }
 
   const notifyApplied = key ? sendConnectionApplied : applyPrimaryRoute
+  let committed: RegistrySnapshots | undefined
 
   await applyConnectionConfigAtomically({
     previousConfig,
@@ -14451,9 +14435,11 @@ ipcMain.handle('hermes:connection-config:apply', async (_event, payload) => {
     // Exercise the same authenticated REST + real WebSocket legs before either
     // config file changes. A rejected OAuth session or blocked /api/ws leaves
     // the previous primary/current connection intact.
-    preflight: !key && modeIsRemoteLike(config.mode) ? () => testDesktopConnectionConfig(payload) : undefined,
+    preflight: !selection && !key && modeIsRemoteLike(config.mode) ? () => testDesktopConnectionConfig(payload) : undefined,
     writeConfig: writeDesktopConnectionConfig,
-    writeRegistry: writeDesktopConnectionsRegistry,
+    writeRegistry: (...args) => {
+      committed = writeDesktopConnectionsRegistry(...args)
+    },
     apply: () =>
       applyConnectionChange({
         cancelAndWait: value => sshBootstrapCoordinator.cancelAndWait(value),
@@ -14467,7 +14453,7 @@ ipcMain.handle('hermes:connection-config:apply', async (_event, payload) => {
             },
             mode: config.mode,
             notifyConnectionApplied: notifyApplied,
-            resumeFirstRunRemote: abandonFirstRunSetupChoiceForRemoteApply,
+            resumeFirstRunRemote: () => getFirstRunSetupGate().abandonForRemoteApply(),
             teardownPrimaryBackend: teardownPrimaryBackendAndWait
           }),
         scope,
@@ -14478,11 +14464,14 @@ ipcMain.handle('hermes:connection-config:apply', async (_event, payload) => {
       })
   })
 
-  return sanitizeDesktopConnectionConfig(config, payload?.profile, loginsFor(_event.sender))
-})
+  if (selection && committed) {
+    await Promise.all(cloudSelectionChanges(committed).map(publishRegistrySave))
+  }
+  return sanitizeDesktopConnectionConfig(config, payload?.profile, loginsFor(sender))
+}
 
 registerDesktopProfilePreferenceIpc(ipcMain, desktopProfilePreferences, connectionId =>
-  readDesktopConnectionsRegistry().connections.some(connection => connection.id === connectionId)
+  readAvailableConnections().connections.some(connection => connection.id === connectionId)
 )
 ipcMain.handle('hermes:profile:get', async () => ({ profile: readActiveDesktopProfile() }))
 // Persistence-only sibling of hermes:profile:set: records the profile the
@@ -14958,7 +14947,7 @@ async function dispatchRegistryApiRequest(
     savedRow: () => readDesktopConnectionsRegistry().connections.find(c => c.id === registryConnectionId),
     ensure: () => request?.passive
       ? ensureRegistryBackend(registryConnectionId, routeProfile, '', { authHost, passive: true })
-      : backendDialClaims.run(`${backendScopeKey(registryConnectionId, routeProfile)}${authHost ? '#auth-host' : ''}`, () => ensureRegistryBackend(registryConnectionId, routeProfile, '', { authHost })),
+      : backendDialClaims.run(`${backendDialKey(registryConnectionId, routeProfile)}${authHost ? '#auth-host' : ''}`, () => ensureRegistryBackend(registryConnectionId, routeProfile, '', { authHost })),
     fetch: (current, currentPath) => fetchJsonForBackend(current, currentPath, { method: request?.method, body: request?.body,
       upload: request?.upload, timeoutMs: resolveTimeoutMs(request?.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS) }),
     forget: failed => forgetRegistryLocalGatewayDescriptor(registryConnectionId, routeProfile, failed),
@@ -14973,6 +14962,7 @@ async function dispatchRegistryApiRequest(
 }
 
 function registryConnectionKind(connectionId) {
+  assertConnectionAllowed(connectionId)
   const registry = readDesktopConnectionsRegistry()
   const source = registry.connections.find(connection => connection.id === connectionId)
 
@@ -16005,14 +15995,18 @@ registerMachineUiPreferences(HERMES_HOME, snapshot => {
 })
 // Another writer (the Webapp) changed the shared list: same teardown as a local save/remove.
 gatewayConnectionsStore.watch({
-  onRegistry: (changes, { after, before }) => {
+  onRegistry: async (changes, { after, before }) => {
+    const primaryGone = keepLightPrimary(before, after)
     if (changes.some(change => change.reason === 'removed')) {
       forgetDesktopGlobalRouteIfRemoved()
+      if (primaryGone) { await resetBootstrapForRetry().catch(() => undefined) }
     }
 
     for (const change of changes) {
       if (change.reason === 'removed') {
         void clearRemovedOauthJars(change.connectionId, before, after)
+        // Light restarts on what is saved, and would ask for its removed launch default forever.
+        if (isLightVariant()) { desktopProfilePreferences.connectionRemoved(change.connectionId) }
       }
 
       if (change.reason !== 'saved') {
@@ -16050,14 +16044,14 @@ registerFsIpc({
   expandUserPath,
   resolveRequestedPathForIpc,
   directoryExists,
-  resolveGitBinary
+  resolveGitBinary,
+  unpackGit: () => userDeviceIpc.unpackGit()
 })
 
 // Git-driven features (worktrees, review pane, repo scan) — see git-ipc.ts.
 registerGitIpc({ primaryProfileKey, resolveGhBinary, resolveGitBinary, root: HERMES_HOME, windowConnectionRoutes })
 
-// Client-side loopback callback for MCP OAuth against remote backends — see
-// mcp-oauth-callback-ipc.ts.
+// Client-side loopback callback for MCP OAuth against remote backends.
 registerMcpOauthCallbackIpc()
 
 // Embedded terminal PTY host (hermes:terminal:*) — see terminal-ipc.ts.
@@ -16071,18 +16065,19 @@ const terminalIpc = registerTerminalIpc({
   getSshConnectionState: scope => sshConnections.get(scope),
   gatewayTarget: owner => terminalGatewayTarget(owner, readDesktopConnectionsRegistry(), sshConnections),
   ensureGatewayBackend: owner =>
-    backendDialClaims.run(backendScopeKey(owner.connectionId, owner.profile), () =>
+    backendDialClaims.run(backendDialKey(owner.connectionId, owner.profile), () =>
       ensureRegistryBackend(owner.connectionId, owner.profile)
     )
 })
 
 const disposeTerminalSession = terminalIpc.disposeTerminalSession
 
-// "Execution on this computer" (hermes:user-device:*) — see user-device/ipc.ts.
 const userDeviceIpc = registerUserDeviceIpc({
   bundledToolsDir: bundledPayload(process.resourcesPath)?.toolsDir,
   findOnPath,
   hermesHome: HERMES_HOME,
+  portal: hermesCloud.agentRegistry,
+  readConnections: () => gatewayConnectionsStore.readStrict().connections,
   rememberLog
 })
 
